@@ -3,7 +3,7 @@ package main
 import (
 	"time"
 
-	"github.com/wosai/ultron/v2"
+	"github.com/jacexh/ultron/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 )

@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wosai/ultron/v2/pkg/genproto"
+	"github.com/jacexh/ultron/v2/pkg/genproto"
 	"go.uber.org/zap"
 )
 

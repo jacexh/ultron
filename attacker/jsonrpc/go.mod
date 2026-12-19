@@ -1,10 +1,10 @@
-module github.com/wosai/ultron/attacker/jsonrpc/v2
+module github.com/jacexh/ultron/attacker/jsonrpc/v2
 
 go 1.18
 
 require (
+	github.com/jacexh/ultron/v2 v2.5.8
 	github.com/stretchr/testify v1.7.1
-	github.com/wosai/ultron/v2 v2.5.8
 )
 
 require (
@@ -43,3 +43,5 @@ require (
 	gopkg.in/yaml.v2 v2.3.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/jacexh/ultron/v2 => ../..

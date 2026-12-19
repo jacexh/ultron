@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wosai/ultron/v2/pkg/genproto"
-	"github.com/wosai/ultron/v2/pkg/statistics"
+	"github.com/jacexh/ultron/v2/pkg/genproto"
+	"github.com/jacexh/ultron/v2/pkg/statistics"
 	"go.uber.org/zap"
 )
 

@@ -7,8 +7,8 @@ import (
 
 	_ "github.com/influxdata/influxdb1-client"
 	influxdb "github.com/influxdata/influxdb1-client/v2"
-	"github.com/wosai/ultron/v2"
-	"github.com/wosai/ultron/v2/pkg/statistics"
+	"github.com/jacexh/ultron/v2"
+	"github.com/jacexh/ultron/v2/pkg/statistics"
 	"go.uber.org/zap"
 )
 

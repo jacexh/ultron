@@ -6,7 +6,7 @@ import (
 	"math/rand"
 	"time"
 
-	"github.com/wosai/ultron/v2/pkg/genproto"
+	"github.com/jacexh/ultron/v2/pkg/genproto"
 )
 
 type (

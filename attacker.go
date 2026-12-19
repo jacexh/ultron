@@ -35,7 +35,7 @@ type (
 )
 
 const (
-	defaultUserAgent = "github.com/wosai/ultron"
+	defaultUserAgent = "github.com/jacexh/ultron"
 )
 
 var (

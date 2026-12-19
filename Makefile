@@ -50,9 +50,9 @@ ultron:
 .PHOY: sync-module-version
 sync-module-version:
 	for dir in `find . -type f -name "go.mod" -exec dirname {} \;`; do \
-		head -n 1 $$dir/go.mod | grep github.com/wosai/ultron/v2$ && continue; \
+		head -n 1 $$dir/go.mod | grep github.com/jacexh/ultron/v2$ && continue; \
 		cd $$dir; \
-		go get github.com/wosai/ultron/v2@${version}; \
+		go get github.com/jacexh/ultron/v2@${version}; \
 		go mod tidy; \
 		cd - > /dev/null; \
 	done

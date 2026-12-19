@@ -60,7 +60,7 @@ func TestHTTPAttacker_Fire(t *testing.T) {
 	attacker := NewHTTPAttacker("http")
 	attacker.Apply(
 		WithPrepareFunc(func(ctx context.Context) (*http.Request, error) {
-			StoreInContext(ctx, "ua", "github.com/wosai/ultron")
+			StoreInContext(ctx, "ua", "github.com/jacexh/ultron")
 			return http.NewRequest(http.MethodGet, "https://httpbin.org/user-agent", nil)
 		}),
 		WithCheckFuncs(
@@ -70,7 +70,7 @@ func TestHTTPAttacker_Fire(t *testing.T) {
 				if !got {
 					return errors.New("failed to carrying data")
 				}
-				if val.(string) != "github.com/wosai/ultron" {
+				if val.(string) != "github.com/jacexh/ultron" {
 					return errors.New("bad value")
 				}
 				Logger.Info("body", zap.ByteString("body", b))

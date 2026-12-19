@@ -10,7 +10,7 @@ import (
 	_ "github.com/influxdata/influxdb1-client"
 	influxdb "github.com/influxdata/influxdb1-client/v2"
 	"github.com/stretchr/testify/assert"
-	"github.com/wosai/ultron/v2"
+	"github.com/jacexh/ultron/v2"
 )
 
 func TestBatchPoints(t *testing.T) {

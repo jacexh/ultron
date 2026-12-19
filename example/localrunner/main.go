@@ -4,8 +4,8 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/wosai/ultron/handler/influxdbv1/v2"
-	"github.com/wosai/ultron/v2"
+	"github.com/jacexh/ultron/handler/influxdbv1/v2"
+	"github.com/jacexh/ultron/v2"
 	_ "go.uber.org/automaxprocs"
 )
 

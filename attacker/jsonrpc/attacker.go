@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wosai/ultron/v2"
+	"github.com/jacexh/ultron/v2"
 )
 
 type (
@@ -167,7 +167,7 @@ func (j *JSONRPCAttacker) Fire(ctx context.Context) error {
 	}
 	req = req.WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	req.Header.Set("User-Agent", "github.com/wosai/ultron")
+	req.Header.Set("User-Agent", "github.com/jacexh/ultron")
 	res, err := j.client.Do(req)
 	if err != nil {
 		return err

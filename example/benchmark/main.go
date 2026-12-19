@@ -5,7 +5,7 @@ import (
 	"time"
 	"runtime"
 
-	"github.com/wosai/ultron/v2"
+	"github.com/jacexh/ultron/v2"
 )
 
 type benchmarkAttacker struct {
