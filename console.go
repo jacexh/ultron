@@ -138,7 +138,14 @@ func SummaryText(r *Report) string {
 	if end.IsZero() && len(r.TimeSeries) > 0 {
 		end = r.TimeSeries[len(r.TimeSeries)-1].Time
 	}
-	fmt.Fprintf(&b, "\nRun %q %s after %v%s\n", r.Plan, reason, end.Sub(r.StartTime).Round(time.Millisecond), labelsText(r.Labels))
+	verdict := ""
+	if r.Verdict != "" && r.Verdict != VerdictUndecided {
+		verdict = ": " + verdictText(r.Verdict)
+	}
+	fmt.Fprintf(&b, "\nRun %q %s after %v%s%s\n", r.Plan, reason, end.Sub(r.StartTime).Round(time.Millisecond), labelsText(r.Labels), verdict)
+	if r.EndDetail != "" {
+		fmt.Fprintf(&b, "%s\n", r.EndDetail)
+	}
 	writeTotal(&b, "", r.Total)
 	for i, s := range r.Stages {
 		writeStage(&b, i, s)
@@ -173,15 +180,32 @@ func writeStage(b *strings.Builder, i int, s StageReport) {
 	fmt.Fprintf(b, "\nStage %d · %s · %s\n", i, loadText(s.Load), exitText(s.Exit))
 	if s.StartTime.IsZero() {
 		b.WriteString("  not started\n")
-		return
 	}
 	for _, seg := range []*SegmentReport{s.Ramp, s.Steady} {
 		if seg != nil {
 			writeSegment(b, s.StartTime, seg)
 		}
 	}
-	// The verdicts of the Thresholds on the Stage go here once the Report
-	// carries them.
+	if len(s.Thresholds) > 0 {
+		b.WriteString("  Thresholds\n")
+		tw := tabwriter.NewWriter(b, 0, 0, 2, ' ', 0)
+		for _, t := range s.Thresholds {
+			fmt.Fprintf(tw, "    %s\t%s", verdictText(t.Verdict), t.Threshold)
+			if t.Observed != "" {
+				fmt.Fprintf(tw, "\tobserved %s", t.Observed)
+			}
+			fmt.Fprintln(tw)
+		}
+		tw.Flush()
+	}
+}
+
+// verdictText spells a failure out loud.
+func verdictText(v Verdict) string {
+	if v == VerdictFailed {
+		return "FAILED"
+	}
+	return string(v)
 }
 
 func writeSegment(b *strings.Builder, stageStart time.Time, seg *SegmentReport) {

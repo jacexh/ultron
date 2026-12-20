@@ -63,3 +63,30 @@ func ExampleStep() {
 	}
 	_ = fire
 }
+
+// A one-shot Run for CI: Thresholds on every Stage and on one of them, a
+// custom one, one that aborts the Run as soon as it fails, and the exit code
+// from the outcome.
+func ExampleExitCode() {
+	plan := ultron.NewPlan("checkout")
+	plan.AddStages(
+		ultron.Stage{Load: ultron.ClosedModel{Concurrency: 200, Ramp: 30 * time.Second}, Exit: ultron.ExitAfter(5 * time.Minute)},
+		ultron.Stage{
+			Load:       ultron.OpenModel{ArrivalRate: 5000, Ramp: time.Minute},
+			Exit:       ultron.ExitAfter(5 * time.Minute),
+			Thresholds: []ultron.Threshold{ultron.ForAll().DroppedRatio().AtMost(0.001)},
+		},
+	)
+	plan.Threshold(
+		ultron.For("login").P99().AtMost(200*time.Millisecond),
+		ultron.ForAll().FailureRatio().AtMost(0.01).AbortOnFail(),
+		ultron.Custom("at least 1000 checkouts", func(seg *ultron.SegmentReport) bool {
+			return seg.Total.Attacks >= 1000
+		}),
+	)
+	run := func(ctx context.Context, mix *ultron.Mix) int {
+		report, err := ultron.Run(ctx, plan, ultron.WithMix(mix))
+		return ultron.ExitCode(report, err) // os.Exit it in main
+	}
+	_ = run
+}

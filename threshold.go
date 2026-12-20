@@ -47,20 +47,20 @@ const (
 type ThresholdSpec struct {
 	// Attacker is the Attacker whose row is checked; empty means all of
 	// them together.
-	Attacker string        `json:"attacker,omitempty"`
-	Kind     ThresholdKind `json:"kind"`
+	Attacker string
+	Kind     ThresholdKind
 	// Quantile is the quantile checked by ThresholdQuantile, in (0, 1].
-	Quantile float64 `json:"quantile,omitempty"`
+	Quantile float64
 	// Duration is the limit of ThresholdQuantile.
-	Duration time.Duration `json:"duration,omitempty"`
+	Duration time.Duration
 	// Value is the limit of ThresholdFailureRatio and ThresholdDroppedRatio
 	// (a ratio in [0, 1]) and of ThresholdThroughput (Attacks per second).
-	Value float64 `json:"value,omitempty"`
+	Value float64
 	// Name names a ThresholdCustom.
-	Name string `json:"name,omitempty"`
+	Name string
 	// AbortOnFail aborts the Run as soon as the Threshold is not met; see
 	// Threshold.AbortOnFail.
-	AbortOnFail bool `json:"abort_on_fail,omitempty"`
+	AbortOnFail bool
 }
 
 // ThresholdTarget is what a Threshold checks: one Attacker or all of them.
@@ -193,7 +193,7 @@ func (t Threshold) String() string {
 	}
 	switch s.Kind {
 	case ThresholdQuantile:
-		return fmt.Sprintf("%s %s <= %v", target, quantileName(s.Quantile), s.Duration)
+		return fmt.Sprintf("%s %s <= %v", target, quantileLabel(s.Quantile), s.Duration)
 	case ThresholdFailureRatio:
 		return fmt.Sprintf("%s failure ratio <= %v", target, s.Value)
 	case ThresholdThroughput:
@@ -208,8 +208,8 @@ func (t Threshold) String() string {
 	return string(s.Kind)
 }
 
-// quantileName is "p99" for 0.99, "p99.9" for 0.999.
-func quantileName(q float64) string {
+// quantileLabel is "p99" for 0.99, "p99.9" for 0.999.
+func quantileLabel(q float64) string {
 	return "p" + strconv.FormatFloat(math.Round(q*1e6)/1e4, 'f', -1, 64)
 }
 
@@ -291,7 +291,7 @@ func (t Threshold) judge(seg *SegmentReport, m LoadModel, warnings int) Threshol
 	switch s.Kind {
 	case ThresholdQuantile:
 		d := durationsOf(seg, s.Attacker, m).Quantile(s.Quantile)
-		res.Observed, passed = d.String(), d <= s.Duration
+		res.Observed, passed = durationText(d), d <= s.Duration
 	case ThresholdFailureRatio:
 		r := seg.Total.FailureRatio
 		if s.Attacker != "" {

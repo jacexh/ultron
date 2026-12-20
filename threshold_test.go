@@ -1,8 +1,12 @@
 package ultron_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -407,4 +411,56 @@ func TestABuiltInThresholdCanBeBuiltBackFromItsSpec(t *testing.T) {
 	if _, err := (ultron.ThresholdSpec{Kind: ultron.ThresholdQuantile, Quantile: 2}).Threshold(); err == nil {
 		t.Error("an invalid spec was built, want an error")
 	}
+}
+
+func TestBuiltInOutputsShowTheVerdicts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	synctest.Test(t, func(t *testing.T) {
+		// shopPlan: one checkout in four fails; Attacks take at most 300ms.
+		plan := shopPlan()
+		plan.Threshold(ultron.ForAll().P99().AtMost(time.Second), ultron.For("checkout").FailureRatio().AtMost(0.1).AbortOnFail())
+		var out bytes.Buffer
+		report := runLocal(t, plan, shopMix(),
+			ultron.WithOutput(ultron.NewJSONFileOutput(path)),
+			ultron.WithOutput(ultron.NewConsoleOutput(&out)),
+			ultron.WithThresholdGracePeriod(time.Second))
+		if report.EndReason != ultron.EndThresholdFailed {
+			t.Fatalf("EndReason = %q, want %q", report.EndReason, ultron.EndThresholdFailed)
+		}
+
+		// The console summary gives the verdict of the Run, why it ended and
+		// the verdict of every Threshold under each Stage.
+		summary := section(t, out.String(), `Run "shop" threshold failed after`, "")
+		if !strings.Contains(summary[0], "FAILED") || !strings.Contains(strings.Join(summary, "\n"), report.EndDetail) {
+			t.Errorf("summary header %q, want the verdict and %q", summary[0], report.EndDetail)
+		}
+		stage0 := strings.Join(section(t, strings.Join(summary, "\n"), "Stage 0", "Stage 1"), "\n")
+		for _, want := range []string{"passed", "all p99 <= 1s", "FAILED", "checkout failure ratio <= 0.1"} {
+			if !strings.Contains(stage0, want) {
+				t.Errorf("stage 0 summary has no %q:\n%s", want, stage0)
+			}
+		}
+		stage1 := strings.Join(section(t, strings.Join(summary, "\n"), "Stage 1", ""), "\n")
+		if !strings.Contains(stage1, "undecided") {
+			t.Errorf("stage 1 summary has no undecided verdict:\n%s", stage1)
+		}
+
+		// The JSON file carries them, and decodes back to the same.
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ultron.DecodeReport(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("DecodeReport: %v", err)
+		}
+		if got.Verdict != ultron.VerdictFailed || got.EndDetail != report.EndDetail ||
+			!reflect.DeepEqual(got.Stages[0].Thresholds, report.Stages[0].Thresholds) ||
+			!reflect.DeepEqual(got.Stages[1].Thresholds, report.Stages[1].Thresholds) {
+			t.Errorf("decoded verdicts %q, %+v; want %q, %+v", got.Verdict, got.Stages[0].Thresholds, report.Verdict, report.Stages[0].Thresholds)
+		}
+		if !strings.Contains(string(raw), `"Verdict": "failed"`) || !strings.Contains(string(raw), `"Kind": "failure_ratio"`) {
+			t.Errorf("the JSON does not spell the verdicts and kinds as words")
+		}
+	})
 }
