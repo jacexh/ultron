@@ -1,6 +1,9 @@
 package ultron_test
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -57,6 +60,180 @@ func TestAPlanPassesWhenItsDurationThresholdIsMetAndFailsWhenNot(t *testing.T) {
 		}
 		if code := ultron.ExitCode(report, nil); code != 1 {
 			t.Errorf("ExitCode = %d, want 1", code)
+		}
+	})
+}
+
+func TestDurationThresholdsLookAtTheSuccessfulAttacksOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Every other Attack fails after 1s; the successful ones take 100ms.
+		var calls atomic.Int64
+		mix := mixOf(newAttacker("a", func(context.Context) error {
+			if calls.Add(1)%2 == 0 {
+				time.Sleep(time.Second)
+				return errors.New("boom")
+			}
+			time.Sleep(100 * time.Millisecond)
+			return nil
+		}))
+		plan := closedPlan(1, 5*time.Second)
+		plan.Threshold(ultron.ForAll().Quantile(1).AtMost(100 * time.Millisecond))
+		report := runLocal(t, plan, mix)
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all p100 <= 100ms": ultron.VerdictPassed})
+	})
+}
+
+func TestUnderTheOpenModelDurationThresholdsLookAtTheResponseTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// As in TestOpenModelStartsSlightlyLateAttacksAtOnceAndDropsVeryLateOnes:
+		// the Service Times are 200ms, one Response Time is 700ms, and the
+		// Start Lag raises a warning.
+		start := time.Now()
+		stalled := false
+		stall := ultron.WithSchedulerStall(func() {
+			if !stalled && time.Since(start) >= 5*time.Second {
+				stalled = true
+				time.Sleep(1500 * time.Millisecond)
+			}
+		})
+		mix := mixOf(newAttacker("a", sleeping(200*time.Millisecond)))
+		plan := planOf(ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 1}, Exit: ultron.ExitAfter(9900 * time.Millisecond)})
+		plan.Threshold(
+			ultron.For("a").Quantile(1).AtMost(500*time.Millisecond),
+			ultron.For("a").Quantile(1).AtMost(800*time.Millisecond),
+			ultron.NoWarnings(),
+		)
+		report := runLocal(t, plan, mix, stall)
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
+			"a p100 <= 500ms": ultron.VerdictFailed,
+			"a p100 <= 800ms": ultron.VerdictPassed,
+			"no warnings":     ultron.VerdictFailed,
+		})
+		if got, err := time.ParseDuration(report.Stages[0].Thresholds[0].Observed); err != nil || got < 650*time.Millisecond {
+			t.Errorf("Observed = %q, want about 700ms", report.Stages[0].Thresholds[0].Observed)
+		}
+	})
+}
+
+func TestPlanThresholdsApplyToEveryStageAndStageThresholdsToTheirOwnSteadySegment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Ramp 0 → 2 over 2s: VU 0 joins at 1s and its first Attack, in the
+		// Ramp, takes 1.5s; every Attack started from 2s on takes 100ms.
+		start := time.Now()
+		mix := mixOf(newAttacker("a", func(context.Context) error {
+			if time.Since(start) < 2*time.Second {
+				time.Sleep(1500 * time.Millisecond)
+			} else {
+				time.Sleep(100 * time.Millisecond)
+			}
+			return nil
+		}))
+		slow := ultron.ForAll().P99().AtMost(50 * time.Millisecond)
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2, Ramp: 2 * time.Second}, Exit: ultron.ExitAfter(5 * time.Second)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2}, Exit: ultron.ExitAfter(3 * time.Second), Thresholds: []ultron.Threshold{slow}},
+		)
+		plan.Threshold(ultron.ForAll().P99().AtMost(200 * time.Millisecond))
+		report := runLocal(t, plan, mix)
+
+		if max := report.Stages[0].Ramp.Attackers[0].ServiceTime.Max(); max != 1500*time.Millisecond {
+			t.Fatalf("Ramp max Service Time = %v, want 1.5s", max)
+		}
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all p99 <= 200ms": ultron.VerdictPassed})
+		assertVerdicts(t, report, 1, map[string]ultron.Verdict{
+			"all p99 <= 200ms": ultron.VerdictPassed,
+			"all p99 <= 50ms":  ultron.VerdictFailed,
+		})
+		if report.Verdict != ultron.VerdictFailed || ultron.ExitCode(report, nil) != 1 {
+			t.Errorf("Verdict, ExitCode = %q, %d; want failed, 1", report.Verdict, ultron.ExitCode(report, nil))
+		}
+	})
+}
+
+func TestFailureRatioAndThroughputThresholdsTargetOneAttackerOrAll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Two Virtual Users run "ok" and "bad" in turn, 100ms each, for 3s:
+		// about 10 Attacks per second each, all of "bad" failing.
+		mix := mixOf(
+			newAttacker("ok", sleeping(100*time.Millisecond)),
+			newAttacker("bad", func(context.Context) error {
+				time.Sleep(100 * time.Millisecond)
+				return errors.New("boom")
+			}),
+		)
+		plan := closedPlan(2, 3*time.Second)
+		plan.Threshold(
+			ultron.For("ok").FailureRatio().AtMost(0),
+			ultron.For("bad").FailureRatio().AtMost(0.9),
+			ultron.ForAll().FailureRatio().AtMost(0.6),
+			ultron.ForAll().FailureRatio().AtMost(0.4),
+			ultron.ForAll().Throughput().AtLeast(19),
+			ultron.For("ok").Throughput().AtLeast(15),
+		)
+		report := runLocal(t, plan, mix)
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
+			"ok failure ratio <= 0":    ultron.VerdictPassed,
+			"bad failure ratio <= 0.9": ultron.VerdictFailed,
+			"all failure ratio <= 0.6": ultron.VerdictPassed,
+			"all failure ratio <= 0.4": ultron.VerdictFailed,
+			"all throughput >= 19/s":   ultron.VerdictPassed,
+			"ok throughput >= 15/s":    ultron.VerdictFailed,
+		})
+	})
+}
+
+func TestDroppedRatioThreshold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// As in TestOpenModelDropsAttacksWhenTheMaximumOfVirtualUsersIsBusy:
+		// half of the planned Attacks are Dropped.
+		mix := mixOf(newAttacker("a", sleeping(29500*time.Millisecond)))
+		plan := planOf(
+			ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 1}, Exit: ultron.ExitAfter(39900 * time.Millisecond)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(time.Second)},
+		)
+		plan.Threshold(ultron.ForAll().DroppedRatio().AtMost(0.5), ultron.ForAll().DroppedRatio().AtMost(0.4))
+		report := runLocal(t, plan, mix)
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
+			"dropped ratio <= 0.5": ultron.VerdictPassed,
+			"dropped ratio <= 0.4": ultron.VerdictFailed,
+		})
+		// The Closed Model drops nothing.
+		assertVerdicts(t, report, 1, map[string]ultron.Verdict{
+			"dropped ratio <= 0.5": ultron.VerdictPassed,
+			"dropped ratio <= 0.4": ultron.VerdictPassed,
+		})
+	})
+}
+
+func TestNoWarningsIsMetByARunWithoutWarnings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := closedPlan(1, 2*time.Second)
+		plan.Threshold(ultron.NoWarnings())
+		report := runLocal(t, plan, mixOf(newAttacker("a", sleeping(100*time.Millisecond))))
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"no warnings": ultron.VerdictPassed})
+		if ultron.ExitCode(report, nil) != 0 {
+			t.Errorf("ExitCode = %d, want 0", ultron.ExitCode(report, nil))
+		}
+	})
+}
+
+func TestACustomThresholdDecidesOnTheStatisticsOfTheSteadySegment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var seen []*ultron.SegmentReport
+		custom := ultron.Custom("at least 25 Attacks", func(seg *ultron.SegmentReport) bool {
+			seen = append(seen, seg)
+			return seg.Total.Attacks >= 25
+		})
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(3 * time.Second)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(2 * time.Second)},
+		)
+		plan.Threshold(custom)
+		report := runLocal(t, plan, mixOf(newAttacker("a", sleeping(100*time.Millisecond))))
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"at least 25 Attacks": ultron.VerdictPassed})
+		assertVerdicts(t, report, 1, map[string]ultron.Verdict{"at least 25 Attacks": ultron.VerdictFailed})
+		if len(seen) != 2 || seen[0].Stage != 0 || seen[1].Stage != 1 || seen[0].Phase != ultron.PhaseSteady || !seen[0].Final {
+			t.Errorf("the function saw %+v, want the final Steady segments of Stages 0 and 1", seen)
 		}
 	})
 }
