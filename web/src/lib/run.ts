@@ -11,6 +11,12 @@ import { type CurveStage, layout, standInLength } from './curve'
 import { count, isSet, latency, level, list, percent, quantileName, rate, span, timeOfDay } from './format'
 
 const ms = (iso: string) => Date.parse(iso)
+
+/** A time in ms, keeping the sub-millisecond digits Date.parse drops. */
+function preciseMs(iso: string): number {
+  const frac = /\.(\d+)/.exec(iso)?.[1] ?? ''
+  return ms(iso) + ((Number(`0.${frac || '0'}`) * 1000) % 1)
+}
 const NS_PER_MS = 1e6
 
 // ---------- Thresholds ----------
@@ -82,20 +88,22 @@ export const quantile = (qs: { Quantile: number; Value: number }[] | null | unde
 function steadyStart(plan: Plan | null, report: Report, i: number): number | undefined {
   const st = report.Stages?.[i]
   if (!st) return undefined
-  if (st.Steady && isSet(st.Steady.StartTime)) return ms(st.Steady.StartTime)
+  if (st.Steady && isSet(st.Steady.StartTime)) return preciseMs(st.Steady.StartTime)
   if (!isSet(st.StartTime)) return undefined
-  return ms(st.StartTime) + (plan?.Stages?.[i]?.Load.Ramp ?? st.Load.Ramp) / NS_PER_MS
+  return preciseMs(st.StartTime) + (plan?.Stages?.[i]?.Load.Ramp ?? st.Load.Ramp) / NS_PER_MS
 }
 
-/** The time points cut in the Steady segment of Stage i. */
+/** The time points of Stage i whose whole period, the Interval ending at the point's Time, lies in its Steady segment. */
 export function steadyPoints(plan: Plan | null, report: Report, i: number): TimePoint[] {
   const start = steadyStart(plan, report, i)
   if (start === undefined) return []
   const st = report.Stages![i]
   const endIso = st.Steady && isSet(st.Steady.EndTime) ? st.Steady.EndTime : st.EndTime
-  const end = isSet(endIso) ? ms(endIso) : Infinity
-  // A point cut mostly after the end (the short one that closes the Run) is left out.
-  return (report.TimeSeries ?? []).filter((p) => p.Stage === i && ms(p.Time) > start && ms(p.Time) - end <= p.Interval / NS_PER_MS / 2)
+  const end = isSet(endIso) ? preciseMs(endIso) : Infinity
+  return (report.TimeSeries ?? []).filter((p) => {
+    const t = preciseMs(p.Time)
+    return p.Stage === i && t - p.Interval / NS_PER_MS >= start && t <= end
+  })
 }
 
 // ---------- The statistics table ----------
