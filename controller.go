@@ -533,6 +533,7 @@ func (r *runState) done() bool {
 func (r *runState) cutTimePoint(now time.Time) {
 	interval := now.Sub(r.lastCut)
 	p := TimePoint{Time: now, Interval: interval, StartLag: StartLag{Max: r.periodLag.max, Mean: r.periodLag.mean()}}
+	p.Stage, p.Workers = min(max(r.current, 0), len(r.stages)-1), len(r.workers)
 	steps := stepsByAttacker(r.period)
 	for _, name := range r.mix {
 		st := r.period.get(statKey{attacker: name})
@@ -698,7 +699,9 @@ func (r *runState) rows(set statsSet, seconds float64) []AttackerReport {
 	steps := stepsByAttacker(set)
 	rows := make([]AttackerReport, 0, len(r.mix))
 	for _, name := range r.mix {
-		rows = append(rows, rowOf(name, set.get(statKey{attacker: name}), steps[name], seconds))
+		row := rowOf(name, set.get(statKey{attacker: name}), steps[name], seconds)
+		row.setQuantiles(r.quantiles)
+		rows = append(rows, row)
 	}
 	return rows
 }

@@ -289,6 +289,11 @@ type TimePoint struct {
 	Time time.Time
 	// Interval is the length of the period.
 	Interval time.Duration
+	// Stage is the index of the Stage that was running when the point was
+	// cut; the last Stage once the Run ended.
+	Stage int
+	// Workers is the number of Workers online when the point was cut.
+	Workers int
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerPoint
 	// StartLag is the Start Lag of the Open Model Attacks that started
@@ -423,6 +428,28 @@ func rowOf(name string, st *attackStats, steps map[string]*attackStats, seconds 
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Kind, b.Kind))
 	})
 	return row
+}
+
+// setQuantiles tells every distribution of the row which quantiles the Run
+// was configured with.
+func (row *AttackerReport) setQuantiles(qs []float64) {
+	for _, d := range []*Distribution{row.ServiceTime, row.FailureServiceTime, row.ResponseTime} {
+		if d != nil {
+			d.quantiles = qs
+		}
+	}
+	for _, s := range row.Steps {
+		for _, d := range []*Distribution{s.ServiceTime, s.FailureServiceTime} {
+			if d != nil {
+				d.quantiles = qs
+			}
+		}
+	}
+	for _, m := range row.Metrics {
+		if m.Values != nil {
+			m.Values.quantiles = qs
+		}
+	}
 }
 
 // sortedNames returns the keys of m by name, with OtherName last.
