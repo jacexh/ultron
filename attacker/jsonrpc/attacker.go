@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/jacexh/ultron/v2"
+	"github.com/jacexh/ultron/v3"
 )
 
 type (
@@ -54,20 +55,22 @@ type (
 	// UnmarshalFunc how to convert response.result to golang struct
 	UnmarshalFunc func([]byte) (interface{}, error)
 
-	// CheckFunc check if response.result meet expectation
+	// CheckFunc checks that the result of a reply meets expectations. It
+	// receives what the UnmarshalFunc returned, or, when the JSONRPCAttacker
+	// has none, the result as it came: a json.RawMessage.
 	CheckFunc func(context.Context, interface{}) error
 
 	// Option ...
 	Option func(*JSONRPCAttacker)
 
-	bytesPool struct {
-		pool sync.Pool
+	// StatusError is the Failure of a reply whose HTTP status is not 2xx
+	// and whose body carries no JSON-RPC error.
+	StatusError struct {
+		StatusCode int
 	}
 )
 
 var (
-	bp = newBytesPool()
-
 	defaultHTTPClient = &http.Client{
 		Timeout: 45 * time.Second,
 		Transport: &http.Transport{
@@ -75,7 +78,6 @@ var (
 			DialContext: (&net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
-				DualStack: true,
 			}).DialContext,
 			DisableKeepAlives:     false,
 			MaxIdleConns:          1000,
@@ -89,23 +91,8 @@ var (
 	_ ultron.Attacker = (*JSONRPCAttacker)(nil)
 )
 
-func newBytesPool() *bytesPool {
-	return &bytesPool{
-		pool: sync.Pool{
-			New: func() interface{} {
-				return bytes.NewBuffer(nil)
-			},
-		},
-	}
-}
-
-func (bp *bytesPool) get() *bytes.Buffer {
-	return bp.pool.Get().(*bytes.Buffer)
-}
-
-func (bp *bytesPool) put(buf *bytes.Buffer) {
-	buf.Reset()
-	bp.pool.Put(buf)
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("jsonrpc: HTTP status %d", e.StatusCode)
 }
 
 func (res *Response) Err() error {
@@ -137,13 +124,15 @@ func (j *JSONRPCAttacker) Name() string {
 	return j.method
 }
 
+// Fire makes one call. It is a Failure when the call cannot be made, when
+// the HTTP status is not 2xx, when the reply is not a JSON-RPC response or
+// carries an error, and when the UnmarshalFunc or a CheckFunc returns an
+// error. The body is read to its end whatever the outcome, so the connection
+// serves the next call.
 func (j *JSONRPCAttacker) Fire(ctx context.Context) error {
 	if j.prepareFunc == nil {
 		panic("call Apply(WithPrepareFunc()) first")
 	}
-
-	ctx = ultron.AllocateStorageInContext(ctx)
-	defer ultron.ClearStorageInContext(ctx)
 
 	v := atomic.AddInt32(&j.id, 1)
 	payload := &Request{
@@ -156,42 +145,51 @@ func (j *JSONRPCAttacker) Fire(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	buf := bp.get()
-	defer bp.put(buf)
-	if _, err = buf.Write(data); err != nil {
-		return err
-	}
-	req, err := http.NewRequest(http.MethodPost, j.endpoint, buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, j.endpoint, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
-	req = req.WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", "github.com/jacexh/ultron")
 	res, err := j.client.Do(req)
 	if err != nil {
 		return err
 	}
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil {
+		return err
+	}
 
 	resObj := new(Response)
-	err = json.NewDecoder(res.Body).Decode(resObj)
-	defer res.Body.Close()
+	err = json.Unmarshal(body, resObj)
+	if res.StatusCode/100 != 2 {
+		// A server may send the JSON-RPC error with a status such as 500:
+		// the error tells more than the status.
+		if err == nil && resObj.Error != nil {
+			return resObj.Error
+		}
+		return &StatusError{StatusCode: res.StatusCode}
+	}
 	if err != nil {
 		return err
 	}
 	if err = resObj.Err(); err != nil {
 		return err
 	}
+	if len(resObj.Result) == 0 {
+		return errors.New("jsonrpc: the reply has neither a result nor an error")
+	}
 
+	var result interface{} = resObj.Result
 	if j.unmarshalFunc != nil {
-		result, err := j.unmarshalFunc(resObj.Result)
-		if err != nil {
+		if result, err = j.unmarshalFunc(resObj.Result); err != nil {
 			return err
 		}
-		for _, checker := range j.checkFuncs {
-			if err := checker(ctx, result); err != nil {
-				return err
-			}
+	}
+	for _, checker := range j.checkFuncs {
+		if err := checker(ctx, result); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -211,6 +209,8 @@ func WithPrepareFunc(fn PrepareFunc) Option {
 	}
 }
 
+// WithCheckFuncs adds checks of the result; they run on every reply without
+// a JSON-RPC error, in order, and the first error is the Failure.
 func WithCheckFuncs(checks ...CheckFunc) Option {
 	return func(j *JSONRPCAttacker) {
 		for _, check := range checks {
@@ -230,11 +230,17 @@ func WithClient(client *http.Client) Option {
 	}
 }
 
+// WithTimeout sets the time limit of each call, as http.Client.Timeout. On
+// the default client, which every JSONRPCAttacker shares, it gives the
+// JSONRPCAttacker a copy of its own first, still sharing the connection
+// pool.
 func WithTimeout(d time.Duration) Option {
 	return func(j *JSONRPCAttacker) {
-		if j.client != nil {
-			j.client.Timeout = d
+		if j.client == defaultHTTPClient {
+			c := *defaultHTTPClient
+			j.client = &c
 		}
+		j.client.Timeout = d
 	}
 }
 

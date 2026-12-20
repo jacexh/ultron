@@ -1,5 +1,7 @@
-go 1.22
+go 1.25.0
 
+// Every module of the repository: the core and the sub-modules, released
+// together under one version number (see docs/release.md).
 use (
 	.
 	./attacker/fastattacker

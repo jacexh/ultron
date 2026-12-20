@@ -1,58 +1,46 @@
-.PHONY: proto
-proto: tools
-	@protoc --proto_path=api/protobuf/ api/protobuf/ultron.proto \
-	--go_out=pkg/genproto \
-	--go_opt=paths=source_relative \
-	--go-grpc_opt=require_unimplemented_servers=false \
-	--go-grpc_out=pkg/genproto \
-	--go-grpc_opt=paths=source_relative
+# Every module of the workspace (go.work): the core and the sub-modules
+# ported to v3.
+PACKAGES := $(addsuffix /...,$(shell go list -m -f '{{.Dir}}'))
 
-	@protoc --proto_path=api/protobuf/ api/protobuf/statistics.proto \
-	--go_out=pkg/statistics \
-	--go_opt=paths=source_relative \
-	--go-grpc_opt=require_unimplemented_servers=false \
-	--go-grpc_out=pkg/statistics \
-	--go-grpc_opt=paths=source_relative
+.PHONY: build
+build:
+	go build $(PACKAGES)
 
 .PHONY: test
-test: 
-	go test -race -covermode=atomic -v -coverprofile=coverage.txt ./... || exit 1;
-	for dir in `find . -type f -name "go.mod" -exec dirname {} \;`; do \
-		if [ $$dir != "." ]; then \
-			cd $$dir; \
-			go test -race -covermode=atomic -v -coverprofile=coverage.txt ./... || exit 1; \
-			cd - > /dev/null ;\
-			lines=`cat $$dir/coverage.txt | wc -l`; \
-			lines=`expr $$lines - 1`; \
-			tail -n $$lines $$dir/coverage.txt >> coverage.txt; \
-		fi; \
-	done
+test:
+	go test -race -covermode=atomic -coverprofile=coverage.txt $(PACKAGES)
+
+.PHONY: vet
+vet:
+	go vet $(PACKAGES)
+
+# Every sub-module requires the same version of the core: they are released
+# together (see docs/release.md).
+.PHONY: versions
+versions:
+	@scripts/release.sh check
 
 .PHONY: benchmark
-benchmark: 
-	for dir in `find . -type f -name "go.mod" -exec dirname {} \;`; do \
-		cd $$dir; \
-		go test -bench=. -run=^Benchmark ./...; \
-		cd - > /dev/null; \
-	done
+benchmark:
+	go test -run='^$$' -bench=. $(PACKAGES)
 
-.PHONY: tools
-tools:
-	@go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.26
-	@go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.1
-	@go install github.com/cweill/gotests/gotests@v1.6.0
+# Regenerates the gRPC code of the Controller↔Worker protocol; needs protoc,
+# protoc-gen-go and protoc-gen-go-grpc. The generated code is committed, so
+# building does not need them.
+.PHONY: proto
+proto:
+	protoc --proto_path=proto \
+		--go_out=. --go_opt=module=github.com/jacexh/ultron/v3 \
+		--go-grpc_out=. --go-grpc_opt=module=github.com/jacexh/ultron/v3 \
+		proto/ultron/v3/ultron.proto
 
-.PHONY: ultron
-ultron:
-	@go run cmd/ultron/main.go
+# The Web interface: its source is in web/, its build output in
+# internal/webui/dist, committed and embedded so that building the module
+# needs no Node. Both need Node and pnpm.
+.PHONY: web
+web:
+	cd web && pnpm install --frozen-lockfile && pnpm build
 
-
-.PHOY: sync-module-version
-sync-module-version:
-	for dir in `find . -type f -name "go.mod" -exec dirname {} \;`; do \
-		head -n 1 $$dir/go.mod | grep github.com/jacexh/ultron/v2$ && continue; \
-		cd $$dir; \
-		go get github.com/jacexh/ultron/v2@${version}; \
-		go mod tidy; \
-		cd - > /dev/null; \
-	done
+.PHONY: web-check
+web-check:
+	cd web && pnpm install --frozen-lockfile && pnpm lint && pnpm typecheck && pnpm test

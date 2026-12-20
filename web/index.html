@@ -1,22 +1,21 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no"
-    />
-    <link rel="stylesheet" href="./static/umi.0d7432e5.css" />
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ultron</title>
     <script>
-      window.routerBase = "/";
-    </script>
-    <script>
-      //! umi version: 3.5.20
+      // The theme follows the system until it is chosen in the app bar.
+      ;(function () {
+        var m = localStorage.getItem('ultron-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        document.documentElement.className = m
+        document.documentElement.dataset.theme = m
+      })()
     </script>
   </head>
-  <body>
+  <body class="bg-background text-foreground">
     <div id="root"></div>
-
-    <script src="./static/umi.4843b187.js"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

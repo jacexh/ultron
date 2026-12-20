@@ -1,170 +1,194 @@
 package ultron
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"sync"
+	"math"
 	"time"
-
-	"github.com/jacexh/ultron/v2/pkg/statistics"
-	"go.uber.org/zap"
 )
 
-type (
-	// scheduler master进程任务调度者
-	scheduler struct {
-		ctx        context.Context
-		cancel     context.CancelFunc
-		plan       *plan
-		supervisor *slaveSupervisor
-		eventbus   reportBus
-		mu         sync.RWMutex
-	}
-)
+// The schedulers of a Worker: how its Virtual Users follow the curve of
+// a Stage share under each Load Model.
 
-func newScheduler(sup *slaveSupervisor) *scheduler {
-	return &scheduler{
-		supervisor: sup,
-		eventbus:   defaultEventBus,
-	}
+// scheduler drives the Virtual Users of a Worker along the curve of its
+// current Stage share. There is one per Load Model.
+type scheduler interface {
+	// start switches to a new Stage share of the scheduler's Load Model.
+	// A share of another Stage closes the segments of the previous one; a
+	// share of the same Stage (a Rebalance) only moves to the new curve.
+	start(share *stageShare)
+	// advance is called when the timer fires.
+	advance()
+	// end stops scheduling and closes the segments of the current Stage.
+	// The Virtual Users finish the Attack they are in, then go idle.
+	end()
+	timer() <-chan time.Time
 }
 
-func (s *scheduler) start(plan *plan) error {
-	if plan == nil {
-		return errors.New("cannot start with an empty plan")
-	}
-	if err := plan.check(); err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	s.ctx, s.cancel = context.WithCancel(context.Background())
-	if err := s.supervisor.StartNewPlan(s.ctx, plan.Name()); err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	s.plan = plan
-	s.mu.Unlock()
-
-	_, _, stage, err := plan.stopCurrentAndStartNext(-1, statistics.SummaryReport{})
-	if err != nil {
-		return err
-	}
-
-	if err := s.supervisor.NextStage(s.ctx, stage.GetStrategy(), stage.GetTimer()); err != nil {
-		return err
-	}
-	return nil
+// closedScheduler drives the Virtual Users of a Worker along the Closed Model
+// curve of its current Stage share: it adds or removes them one at a time
+// during the Ramp and moves new Attacks from the Ramp segment to the Steady
+// one when the Ramp ends. It is used by the Worker's loop goroutine only.
+type closedScheduler struct {
+	w     *worker
+	vus   *vuPool
+	share *stageShare
+	began time.Time // when the Stage started, on this Worker's clock
+	ramp  *time.Timer
 }
 
-func (s *scheduler) stop(done bool) error {
-	s.mu.RLock()
-	plan := s.plan
-	cancel := s.cancel
-	s.mu.RUnlock()
-
-	if plan == nil {
-		return nil
+func (s *closedScheduler) start(share *stageShare) {
+	if s.share != nil && s.share.stage == share.stage {
+		stopTimer(&s.ramp) // a Rebalance: the segments stay open
+	} else {
+		s.closeStage()
 	}
-
-	ps := plan.Status()
-
-	switch {
-	case ps == StatusFinished && done: // 正常结束
-
-	case ps == StatusRunning && !done: // 被中断
-		plan.interrupt()
-
-	case !done && (ps == StatusReady || ps == StatusFinished || ps == StatusInterrupted):
-		return nil
-
-	default:
-		Logger.Warn("unexpected parameters", zap.Bool("done", done), zap.Int("plan_status", int(ps)))
-		return errors.New("unknown status")
-	}
-
-	var err error
-	if err = s.supervisor.Stop(s.ctx, done); err != nil {
-		Logger.Warn("failed to stop slaves", zap.Error(err))
-	}
-	cancel()
-	Logger.Info("canceled all running jobs")
-
-	report, aggErr := s.supervisor.Aggregate(true, statistics.Tag{Key: KeyPlan, Value: plan.Name()})
-	switch {
-	case err == nil && aggErr != nil:
-		return aggErr
-
-	case err != nil && aggErr == nil:
-		return err
-
-	case err != nil && aggErr != nil:
-		return fmt.Errorf("recent error: %w last error:%s", aggErr, err.Error())
-
-	default:
-		s.eventbus.publishReport(report)
-		return nil
-	}
+	s.share = share
+	s.began = time.Now().Add(-share.elapsed)
+	s.advance()
 }
 
-func (s *scheduler) nextStage(stage Stage) error {
-	return s.supervisor.NextStage(s.ctx, stage.GetStrategy(), stage.GetTimer())
+func (s *closedScheduler) end() {
+	s.closeStage()
+	s.share = nil
+	s.w.current.Store(nil)
+	s.vus.scale(0)
 }
 
-// patrol scheduler核心逻辑
-func (s *scheduler) patrol(every time.Duration) error {
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-
-	s.mu.RLock()
-	plan := s.plan
-	ctx := s.ctx
-	s.mu.RUnlock()
-
-	if plan.Status() != StatusRunning {
-		return errors.New("failed to patrol cause the plan is not running")
+// advance brings the level and the segment to where the share's curve is now
+// and arms the timer for the next change.
+func (s *closedScheduler) advance() {
+	stopTimer(&s.ramp)
+	sh := s.share
+	t := time.Since(s.began)
+	phase := PhaseSteady
+	if t < sh.ramp {
+		phase = PhaseRamp
 	}
-
-	stageIndex, _ := plan.Current()
-patrol:
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-
-		case <-ticker.C:
-			report, err := s.supervisor.Aggregate(false, statistics.Tag{Key: KeyPlan, Value: plan.Name()})
-			if err != nil {
-				Logger.Warn("failed to aggregate stats report", zap.Error(err))
-				continue patrol
-			}
-			s.eventbus.publishReport(report)
-
-			stopped, next, stage, err := plan.stopCurrentAndStartNext(stageIndex, report)
-			switch {
-			case err != nil && errors.Is(err, ErrPlanClosed) && stopped: // 当前在最后一个阶段并且执行完成了，此时plan已经完成
-				Logger.Info("current plan is closed")
-				s.stop(true) // TODO： 是否还要做点什么？不做的话会拿到下一次聚合报告？
-				return nil
-
-			case err != nil && errors.Is(err, ErrPlanClosed) && !stopped: // 计划早已经结束，不干了
-				Logger.Info("this plan is complete, stop patrol")
-				return nil
-
-			case err != nil && !errors.Is(err, ErrPlanClosed):
-				Logger.Error("occur error on checking the test plan", zap.Error(err))
-				continue patrol
-
-			case err == nil && stopped: // 下一阶段
-				Logger.Info("start the next stage")
-				if err := s.nextStage(stage); err != nil {
-					Logger.Error("failed to send the configurations of next stage to slaves", zap.Error(err))
-				}
-				stageIndex = next
-
-			default: // 继续巡查
-			}
+	if cur := s.w.current.Load(); cur == nil || cur.key.stage != sh.stage || cur.key.phase != phase {
+		s.w.current.Store(&segment{key: segmentKey{stage: sh.stage, phase: phase}, thinkTime: sh.thinkTime, attackTimeout: sh.attackTimeout})
+		if phase == PhaseSteady && sh.ramp > 0 {
+			s.w.close(segmentKey{stage: sh.stage, phase: PhaseRamp})
 		}
 	}
+	s.vus.scale(closedLevel(sh.from, sh.to, sh.ramp, t))
+	if t < sh.ramp {
+		s.ramp = time.NewTimer(nextLevelChange(sh.from, sh.to, sh.ramp, t) - t)
+	}
+}
+
+// closeStage closes every segment of the current Stage. The caller replaces
+// the current segment before the next report, which is when closed segments
+// are checked for Attacks in progress.
+func (s *closedScheduler) closeStage() {
+	stopTimer(&s.ramp)
+	if s.share != nil {
+		s.w.close(s.share.segments()...)
+	}
+}
+
+func (s *closedScheduler) timer() <-chan time.Time { return timerC(s.ramp) }
+
+// openScheduler starts the Attacks of an Open Model Stage share on an
+// absolute schedule: Attack n is planned at the moment the share's rate curve
+// has accumulated n Attacks plus the share's phase, whenever the previous
+// ones actually started. It
+// hands each to an idle Virtual User, or Drops it. It is used by the Worker's
+// loop goroutine only.
+type openScheduler struct {
+	w         *worker
+	vus       *vuPool
+	cursor    *mixCursor // picks the Attacker of each Attack started
+	tolerance time.Duration
+
+	share      *stageShare
+	began      time.Time // when the Stage started, on this Worker's clock
+	next       int64     // the next Attack to plan
+	rampClosed bool
+	wake       *time.Timer // for the next Attack planned, or the end of the Ramp
+}
+
+func (s *openScheduler) start(share *stageShare) {
+	rebalance := s.share != nil && s.share.stage == share.stage
+	if rebalance {
+		stopTimer(&s.wake) // the segments stay open
+	} else {
+		s.closeStage()
+	}
+	s.share = share
+	s.began = time.Now().Add(-share.elapsed)
+	// Attacks planned before the Worker got the share are not its own.
+	planned := openPlanned(share.fromRate, share.toRate, share.ramp, share.elapsed)
+	s.next = max(int64(math.Ceil(planned-share.phase-1e-9)), 0)
+	s.rampClosed = share.ramp == 0 || (rebalance && s.rampClosed)
+	s.advance()
+}
+
+func (s *openScheduler) end() {
+	s.closeStage()
+	s.share = nil
+}
+
+func (s *openScheduler) closeStage() {
+	stopTimer(&s.wake)
+	if s.share != nil {
+		s.w.close(s.share.segments()...)
+	}
+}
+
+// advance starts or Drops every Attack planned until now, then arms the
+// timer for the next one.
+func (s *openScheduler) advance() {
+	stopTimer(&s.wake)
+	if s.w.beforeDispatch != nil {
+		s.w.beforeDispatch()
+	}
+	sh := s.share
+	now := time.Since(s.began)
+	for {
+		at, ok := openTime(sh.fromRate, sh.toRate, sh.ramp, float64(s.next)+sh.phase)
+		if !ok || at > now {
+			break
+		}
+		phase := PhaseSteady
+		if at < sh.ramp {
+			phase = PhaseRamp
+		}
+		key := segmentKey{stage: sh.stage, phase: phase}
+		counts := s.w.open[key]
+		if counts == nil {
+			counts = &openCounts{}
+			s.w.open[key] = counts
+		}
+		counts.planned++
+		switch {
+		case now-at > s.tolerance:
+			counts.late++
+		case !s.vus.dispatch(openJob{seg: key, entry: s.cursor.peek(), planned: s.began.Add(at), attackTimeout: sh.attackTimeout}, sh.maxVUs):
+			counts.noVirtualUser++
+		default:
+			s.cursor.next()
+		}
+		s.next++
+	}
+	if !s.rampClosed && now >= sh.ramp {
+		s.rampClosed = true
+		s.w.close(segmentKey{stage: sh.stage, phase: PhaseRamp})
+	}
+
+	wake, ok := openTime(sh.fromRate, sh.toRate, sh.ramp, float64(s.next)+sh.phase)
+	if !s.rampClosed && (!ok || sh.ramp < wake) {
+		wake, ok = sh.ramp, true
+	}
+	if ok {
+		s.wake = time.NewTimer(wake - now)
+	}
+}
+
+func (s *openScheduler) timer() <-chan time.Time { return timerC(s.wake) }
+
+// openJob is one Open Model Attack handed to a Virtual User.
+type openJob struct {
+	seg           segmentKey
+	entry         *mixEntry
+	planned       time.Time
+	attackTimeout time.Duration
 }

@@ -1,0 +1,190 @@
+// The protocol between an ultron Controller and its Workers. Each Worker
+// holds one bidirectional stream to the Controller and every message goes
+// through it. Durations are integer nanoseconds.
+syntax = "proto3";
+
+package ultron.v3;
+
+option go_package = "github.com/jacexh/ultron/v3/internal/ultronpb";
+
+service Controller {
+  // Connect is the stream of one Worker. Its first message is a
+  // Registration, answered by a Welcome or a Rejection.
+  rpc Connect(stream WorkerMessage) returns (stream ControllerMessage);
+}
+
+message WorkerMessage {
+  oneof body {
+    Registration register = 1;
+    StatsReport stats = 2;
+    Heartbeat heartbeat = 3;
+  }
+}
+
+message ControllerMessage {
+  oneof body {
+    Welcome welcome = 1;
+    Rejection reject = 2;
+    StageShare share = 3;
+    Stop stop = 4;
+    RunEnd run_end = 5;
+    Heartbeat heartbeat = 6;
+  }
+}
+
+// Heartbeat keeps a quiet stream alive: a Worker sends one per report
+// period while no Run goes on, the Controller one per report period.
+message Heartbeat {}
+
+message Registration {
+  uint32 protocol_version = 1;
+  string ultron_version = 2;
+  // mix_fingerprint summarizes the Attacker names and weights of the Mix.
+  string mix_fingerprint = 3;
+  string name = 4;
+  repeated AttackerWeight attackers = 5;
+}
+
+message AttackerWeight {
+  string name = 1;
+  uint32 weight = 2;
+}
+
+message Welcome {
+  int64 index = 1;
+  int64 report_interval = 2;
+  int64 step_limit = 3;
+  int64 category_limit = 4;
+  int64 metric_limit = 5;
+  int64 cleanup_timeout = 6;
+  int64 late_tolerance = 7;
+  int64 abort_timeout = 8;
+  int64 finalize_timeout = 9;
+  int64 loss_timeout = 10;
+}
+
+message Rejection {
+  string reason = 1;
+}
+
+enum LoadModel {
+  LOAD_MODEL_UNSPECIFIED = 0;
+  LOAD_MODEL_CLOSED = 1;
+  LOAD_MODEL_OPEN = 2;
+}
+
+// StageShare is a Worker's share of a Stage: starting a Stage, a Rebalance
+// and a Worker joining mid-Stage all send it.
+message StageShare {
+  uint64 run = 1;
+  int64 stage = 2;
+  LoadModel model = 3;
+  // from and to are the Concurrency at the start and at the end of the
+  // Ramp under the Closed Model.
+  int64 from = 4;
+  int64 to = 5;
+  // from_rate and to_rate are the Arrival Rate at the start and at the end
+  // of the Ramp under the Open Model.
+  double from_rate = 6;
+  double to_rate = 7;
+  int64 max_virtual_users = 8;
+  int64 ramp = 9;
+  int64 think_time = 10;
+  int64 attack_timeout = 11;
+  // elapsed is how long ago the Stage started.
+  int64 elapsed = 12;
+  // phase, in [0, 1), is where the Worker stands among the Workers sharing
+  // an Open Model Stage: its Attack k is planned when its share of the curve
+  // has accumulated k + phase Attacks, so that the Workers together start
+  // Attacks at the moments one Worker with the whole load would.
+  double phase = 13;
+}
+
+message Stop {
+  // abort cancels the Attacks in progress; otherwise they finish first.
+  bool abort = 1;
+}
+
+message RunEnd {
+  uint64 run = 1;
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_RAMP = 1;
+  PHASE_STEADY = 2;
+}
+
+message SegmentKey {
+  int64 stage = 1;
+  Phase phase = 2;
+}
+
+message StatsReport {
+  uint64 run = 1;
+  // seq is 1, 2, 3, ... per stream.
+  uint64 seq = 2;
+  // covers is the length of the period the report covers.
+  int64 covers = 3;
+  repeated StatsEntry stats = 4;
+  // finished lists the segments the Worker sends no more data for.
+  repeated SegmentKey finished = 5;
+  repeated OpenCounts open = 6;
+  LagStats start_lag = 7;
+  repeated string warnings = 8;
+  int64 virtual_users = 9;
+}
+
+message StatsEntry {
+  SegmentKey segment = 1;
+  string attacker = 2;
+  // step is empty for the Attacks themselves.
+  string step = 3;
+  AttackStats stats = 4;
+}
+
+message AttackStats {
+  uint64 attacks = 1;
+  uint64 failures = 2;
+  uint64 skipped = 3;
+  uint64 cancelled = 4;
+  Distribution service = 5;
+  Distribution failed = 6;
+  Distribution response = 7;
+  map<string, uint64> categories = 8;
+  map<string, int64> counters = 9;
+  map<string, ValueDistribution> observed = 10;
+}
+
+// Distribution is a distribution of durations: a DDSketch of microseconds
+// in the sketch library's own binary encoding, with exact summaries.
+message Distribution {
+  bytes sketch = 1;
+  uint64 count = 2;
+  // sum is in nanoseconds: a double, because the durations of a long Run
+  // add up to more than an int64 holds.
+  double sum = 3;
+  int64 min = 4;
+  int64 max = 5;
+}
+
+message ValueDistribution {
+  bytes sketch = 1;
+  uint64 count = 2;
+  double sum = 3;
+  double min = 4;
+  double max = 5;
+}
+
+message OpenCounts {
+  SegmentKey segment = 1;
+  uint64 planned = 2;
+  uint64 no_virtual_user = 3;
+  uint64 late = 4;
+}
+
+message LagStats {
+  uint64 count = 1;
+  double sum = 2;
+  int64 max = 3;
+}
