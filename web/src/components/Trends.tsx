@@ -135,14 +135,16 @@ export function Trends({ view, attacker, setAttacker }: Props) {
   const failures = thresholds.filter((r) => r.Spec.Kind === 'failure_ratio' && !r.Spec.Attacker)
   const others = thresholds.filter((r) => !throughputs.includes(r) && !p99s.includes(r) && !failures.includes(r))
   const p99 = view.p99[attacker]
-  const failureLimit = failures.map((r) => r.Spec.Value * 100)
-  const lastFailure = points.length ? points[points.length - 1].failure : 0
+  // A trend turns red when its Threshold is not met: by the verdict once
+  // the segment is final, by the figure so far before.
+  const missed = (rs: ThresholdResult[], now: (r: ThresholdResult) => boolean) => rs.some((r) => (view.final ? r.Verdict === 'failed' : now(r)))
   return (
     <div className="flex flex-col gap-4">
       <div className="border-y border-separator">
         <Metric label="Throughput" now={view.throughput === undefined ? '–' : rate(view.throughput).replace('/s', '')} results={throughputs} title="Throughput" unit="per second">
           <Chart
             area
+            danger={missed(throughputs, (r) => view.throughput !== undefined && view.throughput < r.Spec.Value)}
             data={points}
             domain={domain}
             format={(v) => rate(v).replace('/s', '')}
@@ -164,11 +166,15 @@ export function Trends({ view, attacker, setAttacker }: Props) {
           }
           unit="ms"
         >
-          <Chart data={points} domain={domain} format={(v) => msText(v * 1e6)} limits={p99s.map((r) => ({ y: r.Spec.Duration / 1e6, text: `at most ${msText(r.Spec.Duration)} ms` }))} value={(p) => p.p99[attacker]} />
+          <Chart
+            danger={missed(p99s, (r) => p99 !== undefined && p99 > r.Spec.Duration)}
+            data={points}
+            domain={domain}
+            format={(v) => msText(v * 1e6)} limits={p99s.map((r) => ({ y: r.Spec.Duration / 1e6, text: `at most ${msText(r.Spec.Duration)} ms` }))} value={(p) => p.p99[attacker]} />
         </Metric>
         <Metric label="Failure ratio" now={view.failureRatio === undefined ? '–' : percent(view.failureRatio).replace('%', '')} results={failures} title={view.final ? 'Failure ratio' : 'Failure ratio so far'} unit="%">
           <Chart
-            danger={failureLimit.some((l) => lastFailure > l)}
+            danger={missed(failures, (r) => view.failureRatio !== undefined && view.failureRatio > r.Spec.Value)}
             data={points}
             domain={domain}
             format={(v) => `${Number(v.toFixed(2))}`}
