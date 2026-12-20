@@ -69,6 +69,9 @@ func TestJSONFileOutputWritesTheFinalReportWithItsFormatVersion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+			t.Errorf("report file mode = %v, %v; want -rw-r--r--", info.Mode(), err)
+		}
 
 		// The document is versioned, and readable without ultron: enums are
 		// words, Load Models say which they are, distributions carry the
