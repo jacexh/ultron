@@ -689,10 +689,11 @@ func TestControllerServesMetricsAndMountsTheWebInterfaceAtTheRoot(t *testing.T) 
 	}
 	stream.until(t, "the end of the Run", isState("finished"))
 
-	status, body := call(t, srv, http.MethodGet, "/metrics", nil)
-	if status != http.StatusOK || !strings.Contains(string(body), `ultron_attacks_total{attacker="login",stage="1"}`) {
-		t.Errorf("GET /metrics: status %d:\n%s", status, body)
-	}
+	// The Prometheus Output has its own queue: it catches up shortly.
+	eventually(t, "the metrics of the second Stage", func() bool {
+		status, body := call(t, srv, http.MethodGet, "/metrics", nil)
+		return status == http.StatusOK && strings.Contains(string(body), `ultron_attacks_total{attacker="login",stage="1"}`)
+	})
 
 	resp, err := srv.Client().Get(srv.URL + "/")
 	if err != nil {

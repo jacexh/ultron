@@ -506,7 +506,9 @@ func (r *runState) level(i int, now time.Time) float64 {
 	if !st.end.IsZero() && st.end.Before(now) {
 		now = st.end
 	}
-	t := now.Sub(st.start)
+	// A time point may be cut at a moment the loop read before it started
+	// the Stage: the curve starts at the Stage's start.
+	t := max(now.Sub(st.start), 0)
 	switch m := st.stage.Load.(type) {
 	case ClosedModel:
 		return float64(closedLevel(st.from, m.Concurrency, m.Ramp, t))
