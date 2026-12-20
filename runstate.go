@@ -446,7 +446,8 @@ func (r *runState) done() bool {
 func (r *runState) cutTimePoint(now time.Time) {
 	interval := now.Sub(r.lastCut)
 	p := TimePoint{Time: now, Interval: interval, StartLag: StartLag{Max: r.periodLag.max, Mean: r.periodLag.mean()}}
-	p.Stage, p.Workers, p.Level = min(max(r.current, 0), len(r.stages)-1), len(r.workers), r.level(now)
+	p.Stage, p.Workers = min(max(r.current, 0), len(r.stages)-1), len(r.workers)
+	p.Level = r.level(p.Stage, now)
 	steps := stepsByAttacker(r.period)
 	for _, name := range r.mix {
 		st := r.period.get(statKey{attacker: name})
@@ -489,13 +490,16 @@ func (r *runState) cutTimePoint(now time.Time) {
 	r.onPoint(p)
 }
 
-// level is the target level of the load at now along the running Stage's
-// curve: a Concurrency under the Closed Model, an Arrival Rate under the
-// Open one; 0 when no Stage runs.
-func (r *runState) level(now time.Time) float64 {
-	st := r.runningStage()
-	if st == nil {
+// level is the target level of the load of Stage i at now along its curve
+// (a Concurrency under the Closed Model, an Arrival Rate under the Open
+// one), held at the level it ended with once it ended; 0 before it started.
+func (r *runState) level(i int, now time.Time) float64 {
+	st := r.stages[i]
+	if st.start.IsZero() {
 		return 0
+	}
+	if !st.end.IsZero() && st.end.Before(now) {
+		now = st.end
 	}
 	t := now.Sub(st.start)
 	switch m := st.stage.Load.(type) {

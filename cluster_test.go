@@ -4,8 +4,11 @@ package ultron_test
 // transport of ultron.NewCluster, in virtual time.
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -618,6 +621,64 @@ func TestAOneShotWorkerGivesUpAfterAMinuteWithoutAController(t *testing.T) {
 		}
 		if waited := time.Since(start); waited < time.Minute || waited > time.Minute+10*time.Second {
 			t.Errorf("gave up after %v, want about a minute", waited)
+		}
+	})
+}
+
+func TestTimePointsFollowTheTargetLevelAndTheWorkersOnline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		prom := ultron.NewPrometheusOutput()
+		result := runAsync(t, planOf(ultron.Stage{
+			Load: ultron.ClosedModel{Concurrency: 4, Ramp: 4 * time.Second},
+			Exit: ultron.ExitAfter(6 * time.Second),
+		}), cluster.Controller(), ultron.WithExpectedWorkers(2), ultron.WithOutput(prom))
+		stop0, _ := startWorker(t, cluster, mix, "w0")
+		startWorker(t, cluster, mix, "w1")
+		time.Sleep(4500 * time.Millisecond)
+		stop0()
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		var levels []float64
+		var workers []int
+		for _, p := range report.TimeSeries {
+			levels = append(levels, p.Level)
+			workers = append(workers, p.Workers)
+		}
+		// One point per second, plus the last, shorter one when the Run ends.
+		if want := []float64{1, 2, 3, 4, 4, 4, 4}; !slices.Equal(levels, want) {
+			t.Errorf("levels = %v, want %v", levels, want)
+		}
+		if want := []int{2, 2, 2, 2, 1, 1, 1}; !slices.Equal(workers, want) {
+			t.Errorf("Workers online = %v, want %v", workers, want)
+		}
+		samples := scrape(t, prom)
+		if got := one(t, samples, "ultron_workers_online", nil); got != 1 {
+			t.Errorf("ultron_workers_online = %v, want 1", got)
+		}
+		if got := one(t, samples, "ultron_target_concurrency", map[string]string{"stage": "0"}); got != 4 {
+			t.Errorf("ultron_target_concurrency = %v, want 4", got)
+		}
+
+		// The Workers and their events survive the JSON encoding.
+		var buf bytes.Buffer
+		if err := ultron.EncodeReport(&buf, report); err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := ultron.DecodeReport(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(decoded.Workers, report.Workers) {
+			t.Errorf("decoded Workers = %+v, want %+v", decoded.Workers, report.Workers)
+		}
+		left := eventsOf(decoded, ultron.EventWorkerLeft)
+		if len(left) != 1 || left[0].Worker == nil || left[0].Worker.Name != "w0" || len(eventsOf(decoded, ultron.EventRebalanced)) != 1 {
+			t.Errorf("decoded events = %+v, want w0 leaving and a Rebalance", decoded.Events)
 		}
 	})
 }

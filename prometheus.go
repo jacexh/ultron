@@ -34,7 +34,7 @@ import (
 //   - ultron_throughput: a gauge of Attacks per second in the most recent
 //     time point, by attacker.
 //   - ultron_target_concurrency or ultron_target_arrival_rate: a gauge of
-//     the target level of the running Stage.
+//     the target level of the running Stage along its Ramp (TimePoint.Level).
 //   - ultron_start_lag_max_seconds, ultron_start_lag_mean_seconds: gauges
 //     of the Start Lag in the most recent time point.
 //   - ultron_workers_online: a gauge of the Workers online.
@@ -213,13 +213,13 @@ func (o *PrometheusOutput) write(b *bytes.Buffer) {
 		sample("ultron_throughput", a.Throughput, attackerLabel(a.Name), stage)
 	}
 	if p.Stage < len(o.stages) {
-		switch m := o.stages[p.Stage].Load.(type) {
+		switch o.stages[p.Stage].Load.(type) {
 		case ClosedModel:
-			family("ultron_target_concurrency", "gauge", "Target Concurrency of the running Stage.")
-			sample("ultron_target_concurrency", float64(m.Concurrency), stage)
+			family("ultron_target_concurrency", "gauge", "Target Concurrency of the running Stage, following its Ramp.")
+			sample("ultron_target_concurrency", p.Level, stage)
 		case OpenModel:
-			family("ultron_target_arrival_rate", "gauge", "Target Arrival Rate of the running Stage, in Attacks per second.")
-			sample("ultron_target_arrival_rate", m.ArrivalRate, stage)
+			family("ultron_target_arrival_rate", "gauge", "Target Arrival Rate of the running Stage, following its Ramp, in Attacks per second.")
+			sample("ultron_target_arrival_rate", p.Level, stage)
 		}
 	}
 	family("ultron_start_lag_max_seconds", "gauge", "Longest Start Lag of the Open Model Attacks in the most recent time point.")

@@ -330,9 +330,10 @@ type TimePoint struct {
 	Stage int
 	// Workers is the number of Workers online when the point was cut.
 	Workers int
-	// Level is the target level of the load when the point was cut, along
-	// the running Stage's Ramp: a Concurrency under the Closed Model, an
-	// Arrival Rate under the Open one; 0 once the Run ended.
+	// Level is the target level of the load of Stage when the point was
+	// cut, following its Ramp: a Concurrency under the Closed Model, an
+	// Arrival Rate under the Open one. Once the Stage ended, it is the level
+	// the Stage ended with.
 	Level float64
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerPoint
