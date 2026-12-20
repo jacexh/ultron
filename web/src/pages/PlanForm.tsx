@@ -1,10 +1,11 @@
-import { Alert, Button, Disclosure, Input, Label, Surface, Switch, TextField, Typography } from '@heroui/react'
+import { Button, Disclosure, Input, Label, Surface, Switch, TextField, Typography } from '@heroui/react'
 import { type ReactNode, useEffect, useState } from 'react'
 import type { Backend } from '../api/backend'
 import type { Defaults, MixEntry, RunState } from '../api/types'
 import { Num, Pick } from '../components/fields'
 import { LoadCurve } from '../components/LoadCurve'
 import { Page, PageTitle } from '../components/Page'
+import { Problem } from '../components/Problem'
 import { type CurveStage, layout, standInLength } from '../lib/curve'
 import { quantileName, span } from '../lib/format'
 import { type Condition, fromPlan, limitUnit, newKey, type PlanForm as Form, quantileConditions, type StageForm, type ThresholdForm, toPlan } from '../lib/planForm'
@@ -262,17 +263,5 @@ export function PlanForm({ backend, online, onStarted }: Props) {
         </Button>
       </div>
     </Page>
-  )
-}
-
-function Problem({ title, text }: { title: string; text: string }) {
-  return (
-    <Alert status="danger">
-      <Alert.Indicator />
-      <Alert.Content>
-        <Alert.Title>{title}</Alert.Title>
-        <Alert.Description>{text}</Alert.Description>
-      </Alert.Content>
-    </Alert>
   )
 }

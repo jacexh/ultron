@@ -46,6 +46,15 @@ describe('Run page, running', () => {
     expect(backend.stops).toBe(1)
   })
 
+  it('shows why the Controller refused to stop the Run', async () => {
+    const backend = new FakeBackend({ run: runningRun })
+    backend.stopError = 'ultron: no Run is in progress'
+    open(backend)
+    await userEvent.click(await screen.findByRole('button', { name: 'Stop run' }))
+    expect(await screen.findByText(backend.stopError)).toBeInTheDocument()
+    expect(screen.getByText('The run did not stop')).toBeInTheDocument()
+  })
+
   it('draws the load curve with every Stage and the current time, and shows the current Stage', async () => {
     open(new FakeBackend({ run: runningRun }))
     const curve = await screen.findByRole('img', { name: /Load curve/ })
