@@ -217,6 +217,10 @@ func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
 		if !ok {
 			continue
 		}
+		if seg.final {
+			r.warnLate(seg)
+			continue
+		}
 		seg.seen = true
 		key := statKey{attacker: k.attacker, step: k.step}
 		if key.step != "" && !r.limits.steps.admit(key.attacker, key.step) {
@@ -242,6 +246,12 @@ func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
 			continue
 		}
 		if seg, ok := r.stages[k.stage].segments[k.phase]; ok {
+			if seg.final {
+				if c.planned > 0 {
+					r.warnLate(seg)
+				}
+				continue
+			}
 			seg.seen = true
 			seg.open.merge(c)
 			r.periodDropped += c.noVirtualUser + c.late
@@ -250,9 +260,14 @@ func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
 	r.periodLag.merge(rep.startLag)
 	if rep.startLag.max > r.startLagLimit && r.current < len(r.stages) && !r.lagWarned[[2]int{worker, r.current}] {
 		r.lagWarned[[2]int{worker, r.current}] = true
-		r.onEvent(Event{Kind: EventWarning, Time: now, Message: fmt.Sprintf(
+		e := Event{Kind: EventWarning, Time: now, Message: fmt.Sprintf(
 			"worker %s: Start Lag reached %v, over %v: the load generator may have become the bottleneck",
-			r.workerName(worker), rep.startLag.max, r.startLagLimit)}, false)
+			r.workerName(worker), rep.startLag.max, r.startLagLimit)}
+		if w := r.worker(worker); w != nil {
+			lagging := *w
+			e.Worker = &lagging // the Worker the warning is about
+		}
+		r.onEvent(e, false)
 	}
 	for _, k := range rep.finished {
 		if k.stage < 0 || k.stage >= len(r.stages) {
@@ -263,6 +278,13 @@ func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
 			r.maybeFinalize(seg, now)
 		}
 	}
+}
+
+// warnLate warns, once per segment, that data arrived for seg after it was
+// made final. A final segment does not change: its Thresholds were judged on
+// what it held, so the data is left out of the Report and the time series.
+func (r *runState) warnLate(seg *segmentState) {
+	r.warnOnce(fmt.Sprintf("stage %d %s segment: results reported after it was finalized are not counted", seg.key.stage, seg.key.phase))
 }
 
 // maybeFinalize makes seg final once every Worker online that took part in

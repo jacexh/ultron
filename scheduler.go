@@ -89,7 +89,8 @@ func (s *closedScheduler) timer() <-chan time.Time { return timerC(s.ramp) }
 
 // openScheduler starts the Attacks of an Open Model Stage share on an
 // absolute schedule: Attack n is planned at the moment the share's rate curve
-// has accumulated n Attacks, whenever the previous ones actually started. It
+// has accumulated n Attacks plus the share's phase, whenever the previous
+// ones actually started. It
 // hands each to an idle Virtual User, or Drops it. It is used by the Worker's
 // loop goroutine only.
 type openScheduler struct {
@@ -116,7 +117,7 @@ func (s *openScheduler) start(share *stageShare) {
 	s.began = time.Now().Add(-share.elapsed)
 	// Attacks planned before the Worker got the share are not its own.
 	planned := openPlanned(share.fromRate, share.toRate, share.ramp, share.elapsed)
-	s.next = int64(math.Ceil(planned - 1e-9))
+	s.next = max(int64(math.Ceil(planned-share.phase-1e-9)), 0)
 	s.rampClosed = share.ramp == 0 || (rebalance && s.rampClosed)
 	s.advance()
 }
@@ -143,7 +144,7 @@ func (s *openScheduler) advance() {
 	sh := s.share
 	now := time.Since(s.began)
 	for {
-		at, ok := openTime(sh.fromRate, sh.toRate, sh.ramp, s.next)
+		at, ok := openTime(sh.fromRate, sh.toRate, sh.ramp, float64(s.next)+sh.phase)
 		if !ok || at > now {
 			break
 		}
@@ -173,7 +174,7 @@ func (s *openScheduler) advance() {
 		s.w.close(segmentKey{stage: sh.stage, phase: PhaseRamp})
 	}
 
-	wake, ok := openTime(sh.fromRate, sh.toRate, sh.ramp, s.next)
+	wake, ok := openTime(sh.fromRate, sh.toRate, sh.ramp, float64(s.next)+sh.phase)
 	if !s.rampClosed && (!ok || sh.ramp < wake) {
 		wake, ok = sh.ramp, true
 	}

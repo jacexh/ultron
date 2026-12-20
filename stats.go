@@ -1,6 +1,7 @@
 package ultron
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -229,13 +230,13 @@ func (sh *statsShard) inflightOf(seg segmentKey) int {
 // period.
 type lagStats struct {
 	count uint64
-	sum   time.Duration
+	sum   float64 // nanoseconds; see Distribution.sum
 	max   time.Duration
 }
 
 func (l *lagStats) add(d time.Duration) {
 	l.count++
-	l.sum += d
+	l.sum += float64(d)
 	l.max = max(l.max, d)
 }
 
@@ -249,7 +250,7 @@ func (l lagStats) mean() time.Duration {
 	if l.count == 0 {
 		return 0
 	}
-	return l.sum / time.Duration(l.count)
+	return time.Duration(math.Round(l.sum / float64(l.count)))
 }
 
 func newShardedStats() *shardedStats {

@@ -114,7 +114,11 @@ func (ha *HTTPAttacker) Fire(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req = req.WithContext(ctx)
+	// A request made without a context gets the Attack's; one made with a
+	// context derived from it (a deadline of its own, values) keeps it.
+	if req.Context() == context.Background() {
+		req = req.WithContext(ctx)
+	}
 	// change user agent
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", defaultUserAgent)
@@ -123,7 +127,7 @@ func (ha *HTTPAttacker) Fire(ctx context.Context) error {
 	var timing *httpTiming
 	if ha.timingMetrics {
 		timing = new(httpTiming)
-		req = req.WithContext(httptrace.WithClientTrace(ctx, timing.trace()))
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), timing.trace()))
 	}
 	var sent *countingReader
 	if ha.transferMetrics && req.Body != nil && req.Body != http.NoBody {
@@ -142,9 +146,12 @@ func (ha *HTTPAttacker) Fire(ctx context.Context) error {
 	}
 
 	if len(ha.checkFuncs) == 0 {
-		n, _ := io.Copy(io.Discard, res.Body) // no checker defined, discard body
+		// No checker defined: discard the body. A body that cannot be read
+		// to its end is a Failure, as it is with a checker.
+		n, err := io.Copy(io.Discard, res.Body)
+		res.Body.Close()
 		ha.countReceived(ctx, n)
-		return res.Body.Close()
+		return err
 	}
 	body, err := io.ReadAll(res.Body)
 	res.Body.Close()

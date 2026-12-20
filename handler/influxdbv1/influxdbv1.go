@@ -3,7 +3,10 @@
 //
 // Every time point becomes one line per Attacker in the measurement (default
 // "ultron"), timestamped with the time point, tagged with the Attacker, the
-// Plan, the index of the running Stage and the labels of the Run. Its fields
+// Plan, the index of the running Stage and the labels of the Run. A label
+// whose key is taken, by one of those three or by another label, gets the
+// prefix "run_". What the line protocol cannot carry in a name is replaced:
+// a backslash by a slash, a control character by a space. Its fields
 // are attacks, failures and skipped (integers), throughput (Attacks per
 // second), failure_ratio, and, when some Attack succeeded during the period,
 // max_ms and one field per configured quantile, such as p99_ms or p99.9_ms,
@@ -58,7 +61,8 @@ func WithRetentionPolicy(rp string) Option {
 }
 
 // WithMeasurement sets the measurement of the lines. The default is
-// "ultron".
+// "ultron". New refuses a name that is empty or starts with "#", which
+// InfluxDB reads as a comment.
 func WithMeasurement(name string) Option {
 	return func(o *Output) { o.measurement = name }
 }
@@ -88,11 +92,18 @@ func New(addr string, opts ...Option) (*Output, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("influxdbv1: address %q: want an http or https URL", addr)
 	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("influxdbv1: address %q: no host", addr)
+	}
 	u = u.JoinPath("write")
 	u.RawQuery = url.Values{"db": {"ultron"}, "precision": {"ns"}}.Encode()
 	o := &Output{write: u, client: &http.Client{Timeout: 10 * time.Second}, measurement: "ultron"}
 	for _, opt := range opts {
 		opt(o)
+	}
+	o.measurement = sanitize(o.measurement)
+	if strings.TrimSpace(o.measurement) == "" || strings.HasPrefix(o.measurement, "#") {
+		return nil, fmt.Errorf("influxdbv1: measurement %q: want a name that is not empty and does not start with #", o.measurement)
 	}
 	return o, nil
 }
@@ -105,18 +116,21 @@ func setQuery(u *url.URL, k, v string) {
 
 type tag struct{ key, value string }
 
-// reserved are the tag keys the Output sets itself.
-var reserved = map[string]bool{"attacker": true, "plan": true, "stage": true}
-
 // OnRunStart takes the Plan name and the labels of the Run as tags.
 func (o *Output) OnRunStart(_ context.Context, info ultron.RunInfo) error {
-	tags := []tag{{"plan", info.Plan}}
+	tags := []tag{{"plan", sanitize(info.Plan)}}
+	taken := map[string]bool{"attacker": true, "plan": true, "stage": true}
 	for _, k := range slices.Sorted(maps.Keys(info.Labels)) {
-		key := k
-		if reserved[k] {
-			key = "run_" + k
+		key := sanitize(k)
+		if key == "" {
+			continue
 		}
-		tags = append(tags, tag{key, info.Labels[k]})
+		// InfluxDB refuses a line with the same tag key twice.
+		for taken[key] {
+			key = "run_" + key
+		}
+		taken[key] = true
+		tags = append(tags, tag{key, sanitize(info.Labels[k])})
 	}
 	o.mu.Lock()
 	o.tags = tags
@@ -132,7 +146,7 @@ func (o *Output) OnTimePoint(ctx context.Context, p ultron.TimePoint) error {
 
 	var body bytes.Buffer
 	for _, a := range p.Attackers {
-		tags := append([]tag{{"attacker", a.Name}, {"stage", strconv.Itoa(p.Stage)}}, runTags...)
+		tags := append([]tag{{"attacker", sanitize(a.Name)}, {"stage", strconv.Itoa(p.Stage)}}, runTags...)
 		slices.SortStableFunc(tags, func(x, y tag) int { return strings.Compare(x.key, y.key) })
 		body.WriteString(escape(o.measurement, measurementEscaper))
 		for _, t := range tags {
@@ -174,6 +188,8 @@ func (o *Output) OnTimePoint(ctx context.Context, p ultron.TimePoint) error {
 	}
 	defer resp.Body.Close()
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	// Read the rest, so that the connection serves the next write.
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("influxdbv1: write: %s: %s", resp.Status, bytes.TrimSpace(msg))
 	}
@@ -181,9 +197,26 @@ func (o *Output) OnTimePoint(ctx context.Context, p ultron.TimePoint) error {
 }
 
 var (
-	measurementEscaper = strings.NewReplacer(`,`, `\,`, ` `, `\ `, "\n", `\n`)
-	tagEscaper         = strings.NewReplacer(`,`, `\,`, `=`, `\=`, ` `, `\ `, "\n", `\n`)
+	measurementEscaper = strings.NewReplacer(`,`, `\,`, ` `, `\ `)
+	tagEscaper         = strings.NewReplacer(`,`, `\,`, `=`, `\=`, ` `, `\ `)
 )
+
+// sanitize replaces in a measurement, a tag key or a tag value what the line
+// protocol has no way to write. A backslash cannot be escaped: before a
+// comma, a space or an equals sign, or at the end, it would join the name to
+// what follows it. It becomes a slash. A control character, such as a line
+// break that would end the line, becomes a space.
+func sanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\\':
+			return '/'
+		case r < ' ' || r == 0x7f:
+			return ' '
+		}
+		return r
+	}, s)
+}
 
 func escape(s string, r *strings.Replacer) string { return r.Replace(s) }
 

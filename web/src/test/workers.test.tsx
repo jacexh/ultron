@@ -2,6 +2,7 @@ import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import { FakeBackend } from './fake'
+import runningRun from './fixtures/running-run.json'
 import workersRunning from './fixtures/workers-running.json'
 import { open } from './render'
 
@@ -19,6 +20,21 @@ describe('Workers page', () => {
       ['gen-01', '25', '3.4', 'Running'],
       ['gen-02', '25', '132', 'Running'],
     ])
+  })
+
+  it('marks the Worker a Start Lag warning is about, whatever its name', async () => {
+    const lagging = { Index: 1, Name: 'gen-02', Version: 'v3.0.0', JoinTime: '2026-12-20T08:30:00Z', LeaveTime: '0001-01-01T00:00:00Z', VirtualUsers: 25, StartLag: 132_000_000 }
+    const run = structuredClone(runningRun)
+    // The message as the Controller words it: the index, then the name.
+    run.report.Events = [{ Kind: 'warning', Time: '2026-12-20T08:33:30Z', Message: 'worker 1 (gen-02): Start Lag reached 132ms, over 100ms: the load generator may have become the bottleneck', Segment: null, Worker: lagging }] as never
+    const backend = new FakeBackend({
+      run,
+      workers: { online: [worker({ Index: 0, Name: 'gen-01', Status: 'running' }), worker({ Index: 1, Name: 'gen-02', Status: 'running' })], left: [] },
+    })
+    open(backend, '/workers')
+    const table = await screen.findByRole('grid', { name: 'Online workers' })
+    const rows = within(table).getAllByRole('row').slice(1)
+    expect(rows.map((r) => r.querySelector('[role=gridcell]:last-child')?.textContent)).toEqual(['Running', 'Cannot keep up'])
   })
 
   it('shows the online count on the page tab, following pushes', async () => {

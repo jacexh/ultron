@@ -152,7 +152,8 @@ function pointRows(points: TimePoint[]): Row[] {
   const last = points[points.length - 1]
   if (!last) return []
   const sum = <T>(f: (p: TimePoint) => T | undefined, g: (t: T) => number) => points.reduce((n, p) => n + (f(p) === undefined ? 0 : g(f(p)!)), 0)
-  const maxOf = <T>(f: (p: TimePoint) => T | undefined, g: (t: T) => number) => Math.max(0, ...points.map((p) => (f(p) === undefined ? 0 : g(f(p)!))))
+  // Not Math.max(...): a long Run has more points than a call takes arguments.
+  const maxOf = <T>(f: (p: TimePoint) => T | undefined, g: (t: T) => number) => points.reduce((n, p) => (f(p) === undefined ? n : Math.max(n, g(f(p)!))), 0)
   const attacker = (name: string) => (p: TimePoint) => p.Attackers?.find((a) => a.Name === name)
   return (last.Attackers ?? []).flatMap((a: AttackerPoint) => {
     const of = attacker(a.Name)

@@ -15,14 +15,17 @@ const relativeAccuracy = 0.01
 
 // Distribution is a distribution of durations. Quantiles are accurate to
 // within 1% of the true value; durations below one microsecond count as zero.
-// The count, minimum, maximum and mean are exact.
+// The count, minimum and maximum are exact, and so is the mean up to the
+// precision of a float64.
 //
 // The zero value is not usable; Distributions come from a Report.
 type Distribution struct {
 	// sketch holds values in microseconds.
-	sketch   *ddsketch.DDSketch
-	count    uint64
-	sum      time.Duration
+	sketch *ddsketch.DDSketch
+	count  uint64
+	// sum is in nanoseconds; a float, because the durations of a long Run
+	// at a high Throughput add up to more than an int64 holds.
+	sum      float64
 	min, max time.Duration
 	// quantiles are those the Run was configured with: the ones its JSON
 	// encoding and the built-in outputs give.
@@ -56,7 +59,7 @@ func (d *Distribution) add(v time.Duration) {
 		d.max = v
 	}
 	d.count++
-	d.sum += v
+	d.sum += float64(v)
 }
 
 func (d *Distribution) merge(o *Distribution) {
@@ -96,7 +99,7 @@ func (d *Distribution) Mean() time.Duration {
 	if d.count == 0 {
 		return 0
 	}
-	return d.sum / time.Duration(d.count)
+	return time.Duration(math.Round(d.sum / float64(d.count)))
 }
 
 // Quantile returns the duration at quantile q, where q is in [0, 1]; for

@@ -714,7 +714,12 @@ type StageShare struct {
 	ThinkTime       int64   `protobuf:"varint,10,opt,name=think_time,json=thinkTime,proto3" json:"think_time,omitempty"`
 	AttackTimeout   int64   `protobuf:"varint,11,opt,name=attack_timeout,json=attackTimeout,proto3" json:"attack_timeout,omitempty"`
 	// elapsed is how long ago the Stage started.
-	Elapsed       int64 `protobuf:"varint,12,opt,name=elapsed,proto3" json:"elapsed,omitempty"`
+	Elapsed int64 `protobuf:"varint,12,opt,name=elapsed,proto3" json:"elapsed,omitempty"`
+	// phase, in [0, 1), is where the Worker stands among the Workers sharing
+	// an Open Model Stage: its Attack k is planned when its share of the curve
+	// has accumulated k + phase Attacks, so that the Workers together start
+	// Attacks at the moments one Worker with the whole load would.
+	Phase         float64 `protobuf:"fixed64,13,opt,name=phase,proto3" json:"phase,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -829,6 +834,13 @@ func (x *StageShare) GetAttackTimeout() int64 {
 func (x *StageShare) GetElapsed() int64 {
 	if x != nil {
 		return x.Elapsed
+	}
+	return 0
+}
+
+func (x *StageShare) GetPhase() float64 {
+	if x != nil {
+		return x.Phase
 	}
 	return 0
 }
@@ -1273,12 +1285,14 @@ func (x *AttackStats) GetObserved() map[string]*ValueDistribution {
 // Distribution is a distribution of durations: a DDSketch of microseconds
 // in the sketch library's own binary encoding, with exact summaries.
 type Distribution struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sketch        []byte                 `protobuf:"bytes,1,opt,name=sketch,proto3" json:"sketch,omitempty"`
-	Count         uint64                 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
-	Sum           int64                  `protobuf:"varint,3,opt,name=sum,proto3" json:"sum,omitempty"`
-	Min           int64                  `protobuf:"varint,4,opt,name=min,proto3" json:"min,omitempty"`
-	Max           int64                  `protobuf:"varint,5,opt,name=max,proto3" json:"max,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Sketch []byte                 `protobuf:"bytes,1,opt,name=sketch,proto3" json:"sketch,omitempty"`
+	Count  uint64                 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
+	// sum is in nanoseconds: a double, because the durations of a long Run
+	// add up to more than an int64 holds.
+	Sum           float64 `protobuf:"fixed64,3,opt,name=sum,proto3" json:"sum,omitempty"`
+	Min           int64   `protobuf:"varint,4,opt,name=min,proto3" json:"min,omitempty"`
+	Max           int64   `protobuf:"varint,5,opt,name=max,proto3" json:"max,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1327,7 +1341,7 @@ func (x *Distribution) GetCount() uint64 {
 	return 0
 }
 
-func (x *Distribution) GetSum() int64 {
+func (x *Distribution) GetSum() float64 {
 	if x != nil {
 		return x.Sum
 	}
@@ -1495,7 +1509,7 @@ func (x *OpenCounts) GetLate() uint64 {
 type LagStats struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Count         uint64                 `protobuf:"varint,1,opt,name=count,proto3" json:"count,omitempty"`
-	Sum           int64                  `protobuf:"varint,2,opt,name=sum,proto3" json:"sum,omitempty"`
+	Sum           float64                `protobuf:"fixed64,2,opt,name=sum,proto3" json:"sum,omitempty"`
 	Max           int64                  `protobuf:"varint,3,opt,name=max,proto3" json:"max,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1538,7 +1552,7 @@ func (x *LagStats) GetCount() uint64 {
 	return 0
 }
 
-func (x *LagStats) GetSum() int64 {
+func (x *LagStats) GetSum() float64 {
 	if x != nil {
 		return x.Sum
 	}
@@ -1594,7 +1608,7 @@ const file_ultron_v3_ultron_proto_rawDesc = "" +
 	"\floss_timeout\x18\n" +
 	" \x01(\x03R\vlossTimeout\"#\n" +
 	"\tRejection\x12\x16\n" +
-	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xda\x02\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xf0\x02\n" +
 	"\n" +
 	"StageShare\x12\x10\n" +
 	"\x03run\x18\x01 \x01(\x04R\x03run\x12\x14\n" +
@@ -1610,7 +1624,8 @@ const file_ultron_v3_ultron_proto_rawDesc = "" +
 	"think_time\x18\n" +
 	" \x01(\x03R\tthinkTime\x12%\n" +
 	"\x0eattack_timeout\x18\v \x01(\x03R\rattackTimeout\x12\x18\n" +
-	"\aelapsed\x18\f \x01(\x03R\aelapsed\"\x1c\n" +
+	"\aelapsed\x18\f \x01(\x03R\aelapsed\x12\x14\n" +
+	"\x05phase\x18\r \x01(\x01R\x05phase\"\x1c\n" +
 	"\x04Stop\x12\x14\n" +
 	"\x05abort\x18\x01 \x01(\bR\x05abort\"\x1a\n" +
 	"\x06RunEnd\x12\x10\n" +
@@ -1661,7 +1676,7 @@ const file_ultron_v3_ultron_proto_rawDesc = "" +
 	"\fDistribution\x12\x16\n" +
 	"\x06sketch\x18\x01 \x01(\fR\x06sketch\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\x04R\x05count\x12\x10\n" +
-	"\x03sum\x18\x03 \x01(\x03R\x03sum\x12\x10\n" +
+	"\x03sum\x18\x03 \x01(\x01R\x03sum\x12\x10\n" +
 	"\x03min\x18\x04 \x01(\x03R\x03min\x12\x10\n" +
 	"\x03max\x18\x05 \x01(\x03R\x03max\"w\n" +
 	"\x11ValueDistribution\x12\x16\n" +
@@ -1678,7 +1693,7 @@ const file_ultron_v3_ultron_proto_rawDesc = "" +
 	"\x04late\x18\x04 \x01(\x04R\x04late\"D\n" +
 	"\bLagStats\x12\x14\n" +
 	"\x05count\x18\x01 \x01(\x04R\x05count\x12\x10\n" +
-	"\x03sum\x18\x02 \x01(\x03R\x03sum\x12\x10\n" +
+	"\x03sum\x18\x02 \x01(\x01R\x03sum\x12\x10\n" +
 	"\x03max\x18\x03 \x01(\x03R\x03max*S\n" +
 	"\tLoadModel\x12\x1a\n" +
 	"\x16LOAD_MODEL_UNSPECIFIED\x10\x00\x12\x15\n" +

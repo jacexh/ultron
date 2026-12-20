@@ -16,8 +16,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
 # Directories of the sub-modules, relative to the root.
+# The workspace is named explicitly: with GOWORK=off in the environment, go
+# would list the root alone and a release would tag nothing else.
 submodules() {
-	go list -m -f '{{.Dir}}' | while read -r dir; do
+	GOWORK="$root/go.work" go list -m -f '{{.Dir}}' | while read -r dir; do
 		[ "$dir" = "$root" ] || echo "${dir#"$root"/}"
 	done
 }
@@ -38,6 +40,10 @@ check)
 	versions=$(for dir in $(submodules); do
 		echo "$(required "$dir") $dir"
 	done)
+	if [ -z "$versions" ]; then
+		echo "no sub-module found in go.work" >&2
+		exit 1
+	fi
 	echo "$versions"
 	if [ "$(echo "$versions" | awk '{print $1}' | sort -u | wc -l)" -ne 1 ]; then
 		echo "the sub-modules require different versions of $core" >&2
@@ -62,6 +68,18 @@ tags)
 		for dir in $(submodules); do
 			if [ "$(required "$dir")" != "$2" ]; then
 				echo "$dir requires $core $(required "$dir"), not $2: run scripts/release.sh bump $2 first" >&2
+				exit 1
+			fi
+		done
+		# Nothing is tagged unless everything can be: a release with some
+		# of its tags is worse than none.
+		if [ -n "$(git status --porcelain)" ]; then
+			echo "the working tree has changes: commit them first, the tags go on HEAD" >&2
+			exit 1
+		fi
+		for tag in "${tags[@]}"; do
+			if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+				echo "tag $tag exists already" >&2
 				exit 1
 			fi
 		done

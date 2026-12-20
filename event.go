@@ -46,6 +46,7 @@ type Event struct {
 	Message string
 	// Segment is set for EventSegmentFinalized.
 	Segment *SegmentReport
-	// Worker is set for EventWorkerJoined and EventWorkerLeft.
+	// Worker is set for EventWorkerJoined and EventWorkerLeft, and for an
+	// EventWarning about one Worker: its Start Lag.
 	Worker *WorkerStatus
 }

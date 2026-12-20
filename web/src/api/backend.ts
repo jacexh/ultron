@@ -23,7 +23,14 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const text = await res.text()
-  const doc = text ? JSON.parse(text) : null
+  // A proxy in front of the Controller answers its own errors in HTML: the
+  // status says what happened, the body does not.
+  let doc: { error?: string } | null = null
+  try {
+    doc = text ? JSON.parse(text) : null
+  } catch (err) {
+    if (res.ok) throw err
+  }
   if (!res.ok) throw new Error(doc?.error ?? `${method} ${path}: ${res.status} ${res.statusText}`)
   return doc as T
 }

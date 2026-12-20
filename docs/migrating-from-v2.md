@@ -85,7 +85,11 @@ os.Exit(ultron.ExitCode(report, err))
 | `WithClient`, `WithPrepareFunc`, `WithCheckFuncs` | unchanged |
 | `WithTimeout`, `WithDisableKeepAlives`, `WithProxy` | unchanged, except that they no longer change the default client shared by every other HTTP Attacker |
 | – | new: `WithTimingMetrics(true)` (DNS, connect, TLS handshake, time to first byte) and `WithTransferMetrics(true)` (body bytes sent and received), reported as custom metrics of the Attacker; off by default |
-| fastattacker, jsonrpc, mqtt: every exported name | unchanged, under the `/v3` module paths. `WithTimeout` of fastattacker and jsonrpc no longer changes the client shared by the other Attackers |
+| fastattacker: every exported name | unchanged, under the `/v3` module path. Behaviour: each Attack sends its request once (fasthttp's five attempts for an idempotent request are off, also on a client given with `WithClient` that leaves `MaxIdemponentCallAttempts` unset); the deadline of ctx (`Plan.SetAttackTimeout`) bounds the request and fails the Attack; the default client no longer limits the connections per host to 1000; `WithClient(nil)` is ignored; `WithTimeout` no longer changes the client shared by the other Attackers |
+| jsonrpc: every exported name | unchanged, under the `/v3` module path; new: `StatusError`. Behaviour: a reply whose HTTP status is not 2xx is a Failure (the JSON-RPC error of its body if it has one, a `*StatusError` otherwise), and so is a reply with neither result nor error; the `CheckFunc`s run without an `UnmarshalFunc` too, and then receive the result as a `json.RawMessage`; the connection is kept whatever the reply; `WithTimeout` no longer changes the client shared by the other Attackers |
+| mqtt: `MQTTClientPool`, `WithMQTTClientPool`, `NewDynamicClientPool`, `NewFixedNumberClientPool` | `NewConnector(opts)` and `WithConnector(c)`: each Virtual User has its own connection, opened in its first Attack (the time is not counted, and ctx bounds it) and closed when the Virtual User is discarded. `NewConnector` returns an error rather than panicking, connects nothing itself, and leaves the caller's `ClientOptions` unchanged |
+| mqtt: `NewSingleClientPool(opts)` | `WithClient(client)` with a client you connected: every Virtual User works on that one connection, and you disconnect it after the Run |
+| mqtt: the other exported names | unchanged, under the `/v3` module path. `RoundTripTopics()` without topics fails the Attacks instead of panicking |
 
 ### Task, Plan, Stage
 
@@ -131,7 +135,7 @@ os.Exit(ultron.ExitCode(report, err))
 | Console table printed by the library | `ultron.NewConsoleOutput(w)` |
 | Prometheus metrics at `/metrics` of the master's HTTP server | `ultron.NewPrometheusOutput()`, an `http.Handler` you mount; the metric names changed (see its documentation) |
 | `/metrics.json` | `ultron.NewJSONFileOutput(path)` writes the final Report as JSON; `ultron.EncodeReport` and `DecodeReport` |
-| influxdbv1: `NewInfluxDBV1Handler()`, `Apply`, `HandleReport()`, `HandleResult(samplingRate)`, `WithDatabase`, `WithMeasurementReport`, `WithMeasurementResult`, `WithHTTPClient(url, user, password)`, `WithUDPClient`, `WithBufferSize` | `influxdbv1.New(addr, opts...)` returns an Output: `WithDatabase`, `WithRetentionPolicy`, `WithMeasurement`, `WithCredentials(user, password)`, `WithHTTPClient(*http.Client)`. It writes one line per Attacker per time point; individual results and UDP are gone |
+| influxdbv1: `NewInfluxDBV1Handler()`, `Apply`, `HandleReport()`, `HandleResult(samplingRate)`, `WithDatabase`, `WithMeasurementReport`, `WithMeasurementResult`, `WithHTTPClient(url, user, password)`, `WithUDPClient`, `WithBufferSize` | `influxdbv1.New(addr, opts...)` returns an Output: `WithDatabase`, `WithRetentionPolicy`, `WithMeasurement`, `WithCredentials(user, password)`, `WithHTTPClient(*http.Client)`. It writes one line per Attacker per time point; individual results and UDP are gone. `New` refuses an address without host and an empty measurement; in names, a backslash becomes a slash and a control character a space, as the line protocol cannot carry them |
 
 ### Inside `Fire`
 

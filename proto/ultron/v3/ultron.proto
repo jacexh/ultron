@@ -93,6 +93,11 @@ message StageShare {
   int64 attack_timeout = 11;
   // elapsed is how long ago the Stage started.
   int64 elapsed = 12;
+  // phase, in [0, 1), is where the Worker stands among the Workers sharing
+  // an Open Model Stage: its Attack k is planned when its share of the curve
+  // has accumulated k + phase Attacks, so that the Workers together start
+  // Attacks at the moments one Worker with the whole load would.
+  double phase = 13;
 }
 
 message Stop {
@@ -156,7 +161,9 @@ message AttackStats {
 message Distribution {
   bytes sketch = 1;
   uint64 count = 2;
-  int64 sum = 3;
+  // sum is in nanoseconds: a double, because the durations of a long Run
+  // add up to more than an int64 holds.
+  double sum = 3;
   int64 min = 4;
   int64 max = 5;
 }
@@ -178,6 +185,6 @@ message OpenCounts {
 
 message LagStats {
   uint64 count = 1;
-  int64 sum = 2;
+  double sum = 2;
   int64 max = 3;
 }

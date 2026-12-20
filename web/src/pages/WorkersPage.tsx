@@ -14,14 +14,13 @@ function leftSentence(left: Worker[]): string {
   return `${left.length} workers left the run: ${list(left.map(one))}.`
 }
 
-/** The names of the Workers that were warned about for Start Lag in the Run. */
-function lagging(model: Model): Set<string> {
-  const names = new Set<string>()
+/** The indexes of the Workers that were warned about in the Run: for their Start Lag. */
+function lagging(model: Model): Set<number> {
+  const indexes = new Set<number>()
   for (const e of model.run?.report?.Events ?? []) {
-    const m = e.Kind === 'warning' && /^worker (.+): Start Lag/.exec(e.Message)
-    if (m) names.add(m[1])
+    if (e.Kind === 'warning' && e.Worker) indexes.add(e.Worker.Index)
   }
-  return names
+  return indexes
 }
 
 function Status({ w, slow }: { w: Worker; slow: boolean }) {
@@ -69,7 +68,7 @@ export function WorkersPage({ model }: { model: Model }) {
                     <Table.Cell className="text-end">{count(w.VirtualUsers)}</Table.Cell>
                     <Table.Cell className="text-end">{ms(w.StartLag)}</Table.Cell>
                     <Table.Cell className="text-end">
-                      <Status slow={slow.has(w.Name)} w={w} />
+                      <Status slow={slow.has(w.Index)} w={w} />
                     </Table.Cell>
                   </Table.Row>
                 ))}

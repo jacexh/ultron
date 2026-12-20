@@ -1,9 +1,8 @@
 package mqtt_test
 
 // These tests need no broker: the Attackers work on a fake mqtt.Client
-// handed out by a fake MQTTClientPool. Connecting to a broker
-// (NewSingleClientPool, NewFixedNumberClientPool, NewDynamicClientPool) is
-// left to paho.
+// given with WithClient. The connections of a Connector are tested in
+// connector_test.go, against a stand-in for a broker.
 
 import (
 	"context"
@@ -77,29 +76,9 @@ func (c *fakeClient) Subscribe(topic string, qos byte, handler paho.MessageHandl
 	return c.reply()
 }
 
-// pool hands out one client; it counts how many are out.
-type pool struct {
-	client paho.Client
-	mu     sync.Mutex
-	out    int
-}
-
-func (p *pool) Get() (paho.Client, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.out++
-	return p.client, nil
-}
-
-func (p *pool) Put(paho.Client) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.out--
-}
-
 func publisher(client paho.Client, opts ...mqtt.MQTTAttackerOption) *mqtt.MQTTPublishers {
 	return mqtt.NewMQTTPublishers("telemetry", append([]mqtt.MQTTAttackerOption{
-		mqtt.WithMQTTClientPool(&pool{client: client}),
+		mqtt.WithClient(client),
 		mqtt.WithTopicSelector(mqtt.SingleTopic("devices/1")),
 		mqtt.WithPayloadGenerator(func(context.Context) interface{} { return "42" }),
 	}, opts...)...)
@@ -129,16 +108,12 @@ func TestPublisherFailsWithTheErrorOfThePublication(t *testing.T) {
 
 func TestPublisherStopsWaitingWhenTheAttackIsCancelled(t *testing.T) {
 	client := &fakeClient{reply: func() paho.Token { return &token{done: make(chan struct{})} }} // never acknowledged
-	p := &pool{client: client}
-	pub := publisher(client, mqtt.WithMQTTClientPool(p))
+	pub := publisher(client)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(10*time.Millisecond, cancel)
 	if err := pub.Fire(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
-	}
-	if p.out != 0 {
-		t.Errorf("%d clients not given back to the pool", p.out)
 	}
 }
 
@@ -146,7 +121,7 @@ func TestSubscriberSubscribesWithItsHandler(t *testing.T) {
 	client := newFakeClient(nil)
 	var handled bool
 	sub := mqtt.NewMQTTSubscribers("commands",
-		mqtt.WithMQTTClientPool(&pool{client: client}),
+		mqtt.WithClient(client),
 		mqtt.WithTopicSelector(mqtt.SingleTopic("devices/1/commands")),
 		mqtt.WithQOS(2),
 		mqtt.WithMessageHandler(func(paho.Client, paho.Message) { handled = true }),
@@ -178,6 +153,20 @@ func TestRoundTripTopicsTakesTheTopicsInTurn(t *testing.T) {
 	}
 	if want := []string{"a", "b", "c", "a"}; !slices.Equal(got, want) {
 		t.Errorf("topics = %v, want %v", got, want)
+	}
+}
+
+func TestWithoutTopicsTheAttackFails(t *testing.T) {
+	client := newFakeClient(nil)
+	if err := publisher(client, mqtt.WithTopicSelector(mqtt.RoundTripTopics())).Fire(context.Background()); err == nil {
+		t.Error("a publisher without topics published")
+	}
+	sub := mqtt.NewMQTTSubscribers("commands", mqtt.WithClient(client), mqtt.WithTopicSelector(mqtt.RoundTripTopics()))
+	if err := sub.Fire(context.Background()); err == nil {
+		t.Error("a subscriber without topics subscribed")
+	}
+	if len(client.publications)+len(client.subscriptions) != 0 {
+		t.Errorf("sent %d publications and %d subscriptions without a topic", len(client.publications), len(client.subscriptions))
 	}
 }
 

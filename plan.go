@@ -316,17 +316,16 @@ func openPlanned(from, to float64, ramp, t time.Duration) float64 {
 	return (from+to)/2*ramp.Seconds() + to*(t-ramp).Seconds()
 }
 
-// openTime is when Attack n (n = 0, 1, 2, ...) of an Open Model curve is
-// planned: the moment openPlanned reaches n. ok is false if the curve never
-// gets there.
-func openTime(from, to float64, ramp time.Duration, n int64) (at time.Duration, ok bool) {
+// openTime is the moment openPlanned reaches x on an Open Model curve:
+// Attack n (n = 0, 1, 2, ...) of a Worker of phase p is planned at x = n + p.
+// ok is false if the curve never gets there.
+func openTime(from, to float64, ramp time.Duration, x float64) (at time.Duration, ok bool) {
 	if from <= 0 && to <= 0 {
 		return 0, false
 	}
-	if n <= 0 {
+	if x <= 0 {
 		return 0, true
 	}
-	x := float64(n)
 	if inRamp := openPlanned(from, to, ramp, ramp); ramp > 0 && x < inRamp {
 		// Solve a·s² + from·s = x with a = (to-from)/(2·ramp), in the form
 		// that stays accurate whatever the sign of a.

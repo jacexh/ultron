@@ -124,6 +124,7 @@ type activeRun struct {
 	cancelled   <-chan struct{} // the request's ctx until the Run is aborted
 	aborted     bool            // the Run was aborted
 	stopping    bool            // every Stage ended or the Run was aborted
+	checked     time.Time       // when the Thresholds that abort were last checked
 	err         error           // what Run returns
 }
 
@@ -358,6 +359,7 @@ func (c *controller) shutdown() {
 		case <-deadline.C:
 		}
 		s.cancel()
+		s.conn.Close()
 	}
 }
 
@@ -418,6 +420,8 @@ func (c *controller) admit(in registered) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
 			defer cancel()
+			// Closing ends a send that blocks past the timeout.
+			defer context.AfterFunc(ctx, func() { in.conn.Close() })()
 			_ = in.conn.Send(ctx, controllerMessage{reject: &rejection{reason: reason}})
 			in.conn.Close()
 		}()
@@ -493,6 +497,9 @@ func (c *controller) drop(s *session, reason string) {
 	s.closed = true
 	s.cancel()
 	close(s.out)
+	// Closing ends a send the writer is blocked in, which the ctx alone does
+	// not on every transport.
+	s.conn.Close()
 	delete(c.sessions, s.index)
 	defer c.pushWorkers()
 	r := c.run
@@ -547,15 +554,33 @@ func (c *controller) receive(in inbound) {
 // Controller waits one report period longer, so that a lost Worker has
 // stopped before the others take over its load.
 func (c *controller) tick(now time.Time) {
+	var silent []*session
 	for _, i := range c.onlineIndexes() {
-		s := c.sessions[i]
-		if now.Sub(s.lastSeen) > c.cfg.lossTimeout+c.cfg.reportInterval {
-			c.drop(s, fmt.Sprintf("lost: no message for %v", now.Sub(s.lastSeen).Truncate(time.Millisecond)))
-			continue
+		if s := c.sessions[i]; now.Sub(s.lastSeen) > c.cfg.lossTimeout+c.cfg.reportInterval {
+			silent = append(silent, s)
 		}
-		if !s.push(controllerMessage{heartbeat: true}) {
-			c.drop(s, "lost: it does not keep up with the Controller")
+	}
+	// Dropping a Worker may rebalance, which sends to the others: only once
+	// the sessions have been gone through.
+	for _, s := range silent {
+		c.drop(s, fmt.Sprintf("lost: no message for %v", now.Sub(s.lastSeen).Truncate(time.Millisecond)))
+	}
+	c.send(c.onlineIndexes(), func(int) controllerMessage { return controllerMessage{heartbeat: true} })
+}
+
+// send queues for each of the Workers given its message, then lets go of
+// those that do not keep up. Dropping a Worker may rebalance or abort the
+// Run, which sends again: that happens only after every message of this
+// round is queued, so that what it sends is the last word.
+func (c *controller) send(workers []int, message func(position int) controllerMessage) {
+	var behind []*session
+	for i, w := range workers {
+		if s := c.sessions[w]; s != nil && !s.push(message(i)) {
+			behind = append(behind, s)
 		}
+	}
+	for _, s := range behind {
+		c.drop(s, "lost: it does not keep up with the Controller")
 	}
 }
 
@@ -682,13 +707,12 @@ func (c *controller) distribute(now time.Time) {
 		st.participants[w] = true
 	}
 	c.mu.Unlock()
-	for i, w := range workers {
-		sh := r.share.split(i, len(workers))
-		sh.elapsed = now.Sub(st.start)
-		if s := c.sessions[w]; s != nil && !s.push(controllerMessage{share: sh}) {
-			c.drop(s, "lost: it does not keep up with the Controller")
-		}
-	}
+	share, elapsed := r.share, now.Sub(st.start)
+	c.send(workers, func(i int) controllerMessage {
+		sh := share.split(i, len(workers))
+		sh.elapsed = elapsed
+		return controllerMessage{share: sh}
+	})
 }
 
 // rebalance redistributes the running Stage over the Workers of the Run.
@@ -708,11 +732,7 @@ func (c *controller) broadcast(m controllerMessage) {
 	c.mu.Lock()
 	workers := slices.Clone(c.state.workers)
 	c.mu.Unlock()
-	for _, w := range workers {
-		if s := c.sessions[w]; s != nil && !s.push(m) {
-			c.drop(s, "lost: it does not keep up with the Controller")
-		}
-	}
+	c.send(workers, func(int) controllerMessage { return m })
 }
 
 // ingest adds a statistics report of a Worker.
@@ -735,7 +755,13 @@ func (c *controller) ingest(s *session, rep *statsReport) {
 	}
 	c.state.ingest(s.index, rep, now)
 	exitMet := !r.stopping && c.state.attacksExitMet()
-	failed := !r.stopping && !c.state.done() && c.state.abortOnFail(now, c.cfg.thresholdGrace)
+	// The Thresholds that abort are checked once per report period, not
+	// once per Worker: on the first report of the period.
+	failed := false
+	if !r.stopping && !c.state.done() && now.Sub(r.checked) >= c.cfg.reportInterval/2 {
+		r.checked = now
+		failed = c.state.abortOnFail(now, c.cfg.thresholdGrace)
+	}
 	c.mu.Unlock()
 	switch {
 	case failed:

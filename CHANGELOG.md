@@ -24,6 +24,16 @@ Every module is released under the same version.
 - The Controller–Worker protocol is `ultron.v3`; v3 and v2 nodes do not
   interoperate.
 - Logging goes through `log/slog` instead of a global zap logger.
+- `attacker/mqtt`: the client pools are gone. A `Connector` gives every
+  Virtual User its own connection, kept in `ultron.State` and closed with
+  it; `WithClient` shares one connected client.
+- `attacker/jsonrpc`: a reply with a non-2xx status, or with neither `result`
+  nor `error`, is a Failure; check functions always run.
+- `attacker/fastattacker`: one request per Attack (fasthttp's retries are
+  off), no cap on connections per host, and the Attack's deadline is obeyed.
+- A Threshold with nothing to judge it on (no successful Attack for a
+  quantile, no completed one for a Failure ratio, none planned for a Dropped
+  ratio) is undecided, which fails the Run, instead of passed.
 
 ### Features
 
@@ -48,6 +58,16 @@ Every module is released under the same version.
 - `WithTimeout`, `WithDisableKeepAlives` and `WithProxy` of the HTTP Attacker,
   and `WithTimeout` of fastattacker and jsonrpc, no longer change the client
   every other Attacker shares.
+- Workers sharing an Open Model Stage take turns instead of starting their
+  Attacks at the same moments.
+- A segment no longer changes once it is final: results reported later are
+  left out, with a warning.
+- `ultron.Sleep` in one goroutine of an Attack is no longer taken out of a
+  Step running in another.
+- The HTTP Attacker fails an Attack whose body cannot be read to its end
+  when no check is set, and keeps the context a prepared request was made
+  with.
+- The Web interface marks the Workers warned about for their Start Lag.
 
 ## v2.5.1
 

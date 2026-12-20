@@ -108,16 +108,26 @@ type stageShare struct {
 	// elapsed is how long ago the Stage started. A duration rather than a
 	// point in time, so the Worker does not depend on clocks agreeing.
 	elapsed time.Duration
+	// phase, in [0, 1), is where the Worker stands among the Workers that
+	// share an Open Model Stage: its Attack k is planned when its share of
+	// the curve has accumulated k + phase Attacks. Worker i of n has phase
+	// i/n, so that together they start Attacks at the moments one Worker
+	// with the whole load would, instead of all at the same moments.
+	phase float64
 }
 
 // split returns the share of the Worker at position i among n Workers: the
 // Concurrency, Arrival Rate and maximum Virtual Users divided evenly, the
-// remainder of a Concurrency going one by one to the first Workers.
+// remainder of a Concurrency going one by one to the first Workers. Under
+// the Open Model the Workers take turns: see stageShare.phase.
 func (s *stageShare) split(i, n int) *stageShare {
 	c := *s
 	c.from, c.to = splitInt(s.from, i, n), splitInt(s.to, i, n)
 	c.fromRate, c.toRate = s.fromRate/float64(n), s.toRate/float64(n)
 	c.maxVUs = splitInt(s.maxVUs, i, n)
+	if c.open {
+		c.phase = float64(i) / float64(n)
+	}
 	if c.open && c.maxVUs < 1 && (c.fromRate > 0 || c.toRate > 0) {
 		c.maxVUs = 1
 	}

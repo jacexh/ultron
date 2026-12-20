@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,5 +102,172 @@ func TestFastHTTPAttackerTimeoutDoesNotChangeOtherAttackers(t *testing.T) {
 	}
 	if err := patient.Fire(t.Context()); err != nil {
 		t.Errorf("the timeout of another Attacker applied: %v", err)
+	}
+}
+
+// listen serves handler on a loopback TCP port and returns its URL.
+func listen(t *testing.T, handler fasthttp.RequestHandler) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go fasthttp.Serve(ln, handler)
+	t.Cleanup(func() { ln.Close() })
+	return "http://" + ln.Addr().String() + "/"
+}
+
+func call(method, url string) fastattacker.FastHTTPAttackerOption {
+	return fastattacker.WithPrepareFunc(func(_ context.Context, r *fasthttp.Request) error {
+		r.SetRequestURI(url)
+		r.Header.SetMethod(method)
+		return nil
+	})
+}
+
+// One Attack is one request on the wire, even when it fails in a way
+// fasthttp would retry by default: the server hanging up, or timing out.
+func TestFastHTTPAttackerSendsEachRequestOnce(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var requests atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { // read the request, then hang up without a reply
+				conn.Read(make([]byte, 4096))
+				requests.Add(1)
+				conn.Close()
+			}()
+		}
+	}()
+	url := "http://" + ln.Addr().String() + "/"
+
+	clients := map[string]fastattacker.FastHTTPAttackerOption{
+		"the default client":           func(*fastattacker.FastHTTPAttacker) {},
+		"a client with no retry count": fastattacker.WithClient(&fasthttp.Client{}),
+	}
+	for name, client := range clients {
+		for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPut} {
+			requests.Store(0)
+			attacker := fastattacker.NewFastHTTPAttacker("once")
+			attacker.Apply(client, call(method, url))
+			if err := attacker.Fire(t.Context()); err == nil {
+				t.Errorf("%s, %s: Fire succeeded against a server that hangs up", name, method)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Errorf("%s, %s: the server saw %d requests for one Attack, want 1", name, method, n)
+			}
+		}
+	}
+
+	requests.Store(0)
+	slow := listen(t, func(*fasthttp.RequestCtx) {
+		requests.Add(1)
+		time.Sleep(300 * time.Millisecond)
+	})
+	attacker := fastattacker.NewFastHTTPAttacker("timeout")
+	attacker.Apply(call(fasthttp.MethodGet, slow), fastattacker.WithTimeout(50*time.Millisecond))
+	start := time.Now()
+	if err := attacker.Fire(t.Context()); !errors.Is(err, fasthttp.ErrTimeout) {
+		t.Errorf("err = %v, want fasthttp.ErrTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Errorf("a 50ms timeout took %v: the request was sent again", elapsed)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("the server saw %d requests for one timed-out Attack, want 1", n)
+	}
+}
+
+// The deadline of ctx bounds the Attack: a reply that comes after it is a
+// Failure, not a slow success.
+func TestFastHTTPAttackerObeysTheDeadlineOfCtx(t *testing.T) {
+	url := listen(t, func(*fasthttp.RequestCtx) { time.Sleep(500 * time.Millisecond) })
+	attacker := fastattacker.NewFastHTTPAttacker("slow")
+	attacker.Apply(call(fasthttp.MethodPost, url))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := attacker.Fire(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Errorf("Fire took %v with a 50ms deadline", elapsed)
+	}
+}
+
+// With Plan.SetAttackTimeout, the slow Attacks are Failures of category
+// "timeout".
+func TestFastHTTPAttackerTimesOutInARun(t *testing.T) {
+	url := listen(t, func(*fasthttp.RequestCtx) { time.Sleep(300 * time.Millisecond) })
+	attacker := fastattacker.NewFastHTTPAttacker("slow")
+	attacker.Apply(call(fasthttp.MethodGet, url))
+
+	mix := ultron.NewMix()
+	mix.Add(attacker, 1)
+	plan := ultron.NewPlan("fasthttp")
+	plan.SetAttackTimeout(30 * time.Millisecond)
+	plan.AddStages(ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2}, Exit: ultron.ExitAfterAttacks(4)})
+	report, err := ultron.Run(t.Context(), plan, ultron.WithMix(mix), ultron.WithReportInterval(10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := report.Attackers[0]
+	if row.Attacks < 4 || row.Failures != row.Attacks {
+		t.Errorf("%d Attacks, %d Failures; want every Attack to fail", row.Attacks, row.Failures)
+	}
+	for _, f := range row.FailureCategories {
+		if f.Name != ultron.CategoryTimeout {
+			t.Errorf("Failure category %q, want %q", f.Name, ultron.CategoryTimeout)
+		}
+	}
+}
+
+// The default client does not fail Attacks on the generator's side: every
+// Attack in progress gets a connection, however many there are.
+func TestFastHTTPAttackerHasNoConnectionLimit(t *testing.T) {
+	const concurrent = 1100 // more than the 1000 the default client allowed
+	release := make(chan struct{})
+	var arrived atomic.Int32
+	url := listen(t, func(*fasthttp.RequestCtx) {
+		arrived.Add(1)
+		<-release
+	})
+	attacker := fastattacker.NewFastHTTPAttacker("many")
+	attacker.Apply(call(fasthttp.MethodGet, url))
+
+	errs := make(chan error, concurrent)
+	for range concurrent {
+		go func() { errs <- attacker.Fire(t.Context()) }()
+	}
+	for deadline := time.Now().Add(10 * time.Second); arrived.Load() < concurrent && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := arrived.Load(); n != concurrent {
+		t.Errorf("%d of %d concurrent requests reached the server", n, concurrent)
+	}
+	close(release)
+	for range concurrent {
+		if err := <-errs; err != nil {
+			t.Fatalf("Fire: %v", err)
+		}
+	}
+}
+
+func TestFastHTTPAttackerIgnoresANilClient(t *testing.T) {
+	url := listen(t, func(*fasthttp.RequestCtx) {})
+	attacker := fastattacker.NewFastHTTPAttacker("get")
+	attacker.Apply(fastattacker.WithClient(nil), call(fasthttp.MethodGet, url))
+	if err := attacker.Fire(t.Context()); err != nil {
+		t.Errorf("Fire: %v", err)
 	}
 }

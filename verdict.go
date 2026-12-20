@@ -20,8 +20,9 @@ const (
 	VerdictFailed Verdict = "failed"
 	// VerdictUndecided means the Threshold could not be judged: the
 	// segment is not final (yet), the Stage ended before its Ramp did and
-	// has no Steady segment, or the Run was aborted during the Stage. For a
-	// Run, that it is in progress.
+	// has no Steady segment, the Run was aborted during the Stage, or the
+	// segment has nothing to judge it on (see Threshold). For a Run, that
+	// it is in progress.
 	VerdictUndecided Verdict = "undecided"
 )
 
@@ -47,6 +48,12 @@ func (p *Plan) thresholdsOf(i int) []Threshold {
 
 // judge checks t against a segment of a Stage under Load Model m; warnings
 // is the number of warnings raised so far.
+//
+// A Threshold on a value that nothing was observed of is undecided, not
+// passed: a quantile without a successful Attack, a Failure ratio without a
+// completed Attack, a Dropped ratio without a planned one. Otherwise a target
+// that is down, or a load generator that Drops everything, would meet every
+// limit on Response Time.
 func (t Threshold) judge(seg *SegmentReport, m LoadModel, warnings int) ThresholdResult {
 	res := ThresholdResult{Threshold: t.String(), Spec: t.spec, Verdict: VerdictFailed}
 	var observed float64
@@ -54,12 +61,22 @@ func (t Threshold) judge(seg *SegmentReport, m LoadModel, warnings int) Threshol
 	s := t.spec
 	switch s.Kind {
 	case ThresholdQuantile:
-		d := responseTimesOf(seg, s.Attacker, m).Quantile(s.Quantile)
+		times := responseTimesOf(seg, s.Attacker, m)
+		if times.Count() == 0 {
+			res.Verdict = VerdictUndecided
+			return res
+		}
+		d := times.Quantile(s.Quantile)
 		observed, passed = float64(d), d <= s.Duration
 	case ThresholdFailureRatio:
-		r := seg.Total.FailureRatio
+		r, attacks := seg.Total.FailureRatio, seg.Total.Attacks
 		if s.Attacker != "" {
-			r = rowNamed(seg, s.Attacker).FailureRatio
+			row := rowNamed(seg, s.Attacker)
+			r, attacks = row.FailureRatio, row.Attacks
+		}
+		if attacks == 0 {
+			res.Verdict = VerdictUndecided
+			return res
 		}
 		observed, passed = r, r <= s.Value
 	case ThresholdThroughput:
@@ -71,6 +88,10 @@ func (t Threshold) judge(seg *SegmentReport, m LoadModel, warnings int) Threshol
 	case ThresholdDroppedRatio:
 		r := 0.0
 		if seg.Dropped != nil {
+			if seg.Dropped.Planned == 0 {
+				res.Verdict = VerdictUndecided
+				return res
+			}
 			r = seg.Dropped.Ratio
 		}
 		observed, passed = r, r <= s.Value

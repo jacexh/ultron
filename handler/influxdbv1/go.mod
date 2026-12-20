@@ -2,7 +2,10 @@ module github.com/jacexh/ultron/handler/influxdbv1/v3
 
 go 1.25
 
-require github.com/jacexh/ultron/v3 v3.0.0
+require (
+	github.com/influxdata/influxdb1-client v0.0.0-20200827194710-b269163b24ab
+	github.com/jacexh/ultron/v3 v3.0.0
+)
 
 require (
 	github.com/DataDog/sketches-go v1.4.8 // indirect

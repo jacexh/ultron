@@ -85,6 +85,9 @@ func (o *ConsoleOutput) OnTimePoint(_ context.Context, p TimePoint) error {
 	if p.StartLag.Max > 0 {
 		fmt.Fprintf(&b, " · Start Lag max %s, mean %s", durationText(p.StartLag.Max), durationText(p.StartLag.Mean))
 	}
+	if p.Dropped > 0 {
+		fmt.Fprintf(&b, " · Dropped: %s", countText(p.Dropped))
+	}
 	fmt.Fprintf(&b, " · Workers online: %d\n", p.Workers)
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	header := []string{"  ATTACKER", "ATTACKS", "FAILURES", "THROUGHPUT"}

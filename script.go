@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -22,7 +23,11 @@ import (
 //
 // Steps can be nested; each is counted on its own, by name, with no
 // hierarchy, and an outer Step's time includes the inner ones. Time spent in
-// Sleep is not counted; time spent in time.Sleep is.
+// Sleep is not counted; time spent in time.Sleep is. A Sleep counts against
+// the Steps it is called in, through the ctx their fn was given, and against
+// no other: goroutines Fire starts may run Steps side by side. Sleeps that
+// overlap inside one Step are each left out in full, so keep them out of
+// Steps whose time matters.
 //
 // An Attacker has at most 100 Step names by default (see WithStepLimit);
 // further names are counted as "(other)", with one warning.
@@ -33,11 +38,36 @@ func Step(ctx context.Context, name string, fn func(ctx context.Context) error) 
 	if sc == nil {
 		return fn(ctx)
 	}
+	frame := &stepFrame{parent: frameOf(ctx)}
 	start := time.Now()
-	excluded := sc.excludedSoFar()
-	err := fn(ctx)
-	sc.addStep(name, time.Since(start)-(sc.excludedSoFar()-excluded), err != nil)
+	err := fn(context.WithValue(ctx, stepFrameKey{}, frame))
+	sc.addStep(name, max(time.Since(start)-time.Duration(frame.excluded.Load()), 0), err != nil)
 	return err
+}
+
+// stepFrame is the time to leave out of one Step in progress: what Sleep
+// waited, and what State spent creating a state, under the Step's ctx. It
+// is kept per Step, not per Attack, so that what one goroutine of an Attack
+// waits is not taken out of the Steps of another.
+type stepFrame struct {
+	excluded atomic.Int64 // nanoseconds
+	parent   *stepFrame   // the Step this one is nested in
+}
+
+type stepFrameKey struct{}
+
+func frameOf(ctx context.Context) *stepFrame {
+	f, _ := ctx.Value(stepFrameKey{}).(*stepFrame)
+	return f
+}
+
+// excludeFrom leaves d out of the Attack of sc and of every Step in progress
+// under ctx.
+func excludeFrom(ctx context.Context, sc *attackScope, d time.Duration) {
+	for f := frameOf(ctx); f != nil; f = f.parent {
+		f.excluded.Add(int64(d))
+	}
+	sc.exclude(d)
 }
 
 // Sleep waits d, or until ctx ends, in which case it returns the cause. The
@@ -64,7 +94,7 @@ func Sleep(ctx context.Context, d time.Duration) error {
 		err = context.Cause(ctx)
 	}
 	if sc := scopeOf(ctx); sc != nil {
-		sc.exclude(time.Since(start))
+		excludeFrom(ctx, sc, time.Since(start))
 	}
 	return err
 }
@@ -96,11 +126,12 @@ func State[T any](ctx context.Context, init func(ctx context.Context) (T, error)
 		return v.(T), nil
 	}
 
+	// init runs in a frame of its own, to tell the waits it made through
+	// Sleep, which are already left out, from the rest of its time.
+	frame := &stepFrame{parent: frameOf(ctx)}
 	start := time.Now()
-	excluded := vu.scope.excludedSoFar()
-	v, err := init(ctx)
-	// Waits init made through Sleep are already excluded.
-	vu.scope.exclude(time.Since(start) - (vu.scope.excludedSoFar() - excluded))
+	v, err := init(context.WithValue(ctx, stepFrameKey{}, frame))
+	excludeFrom(ctx, &vu.scope, max(time.Since(start)-time.Duration(frame.excluded.Load()), 0))
 	if err != nil {
 		return zero, err
 	}
@@ -269,12 +300,6 @@ func (sc *attackScope) end() {
 	sc.mu.Lock()
 	sc.open = false
 	sc.mu.Unlock()
-}
-
-func (sc *attackScope) excludedSoFar() time.Duration {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	return sc.excluded
 }
 
 func (sc *attackScope) exclude(d time.Duration) {

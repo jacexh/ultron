@@ -46,7 +46,14 @@ type grpcListener struct {
 	once   sync.Once
 }
 
+// maxReportSize bounds a message from a Worker. A statistics report holds a
+// sketch per Attacker, Step and custom metric of every segment with data,
+// which at the default limits on names can exceed gRPC's default of 4 MiB;
+// a Worker whose report is refused reconnects and loses it.
+const maxReportSize = 64 << 20
+
 func newGRPCListener(lis net.Listener, opts ...grpc.ServerOption) *grpcListener {
+	opts = append([]grpc.ServerOption{grpc.MaxRecvMsgSize(maxReportSize)}, opts...)
 	l := &grpcListener{server: grpc.NewServer(opts...), conns: make(chan controllerConn), closed: make(chan struct{})}
 	pb.RegisterControllerServer(l.server, &controllerService{l: l})
 	go func() { _ = l.server.Serve(lis) }()

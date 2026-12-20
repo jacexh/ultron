@@ -2,7 +2,9 @@ package fastattacker
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jacexh/ultron/v3"
@@ -36,13 +38,19 @@ var (
 	_ ultron.Attacker = (*FastHTTPAttacker)(nil)
 )
 
+// newDefaultClient returns a client set up to generate load rather than to
+// serve an application: it sends each request once, where fasthttp would
+// send an idempotent one up to five times, and it opens as many connections
+// to a host as there are Attacks in progress, where fasthttp would fail the
+// Attacks beyond a limit without sending them.
 func newDefaultClient() *fasthttp.Client {
 	return &fasthttp.Client{
-		Name:                defaultUserAgent,
-		MaxConnsPerHost:     1000,
-		MaxIdleConnDuration: 30 * time.Second,
-		ReadTimeout:         30 * time.Second,
-		WriteTimeout:        30 * time.Second,
+		Name:                      defaultUserAgent,
+		MaxConnsPerHost:           math.MaxInt32,
+		MaxIdemponentCallAttempts: 1,
+		MaxIdleConnDuration:       30 * time.Second,
+		ReadTimeout:               30 * time.Second,
+		WriteTimeout:              30 * time.Second,
 	}
 }
 
@@ -60,6 +68,11 @@ func (fa *FastHTTPAttacker) Name() string {
 	return fa.name
 }
 
+// Fire sends the request once and checks the response. The deadline of ctx
+// (see ultron.Plan.SetAttackTimeout) bounds the whole exchange: when it
+// passes, Fire fails with context.DeadlineExceeded and the connection is
+// dropped. fasthttp cannot interrupt a request in progress otherwise: a ctx
+// cancelled without a deadline stops Fire before it sends, not after.
 func (fa *FastHTTPAttacker) Fire(ctx context.Context) error {
 	if fa.prepareFunc == nil {
 		panic("call Apply(WithPrepareFunc()) first")
@@ -81,7 +94,18 @@ func (fa *FastHTTPAttacker) Fire(ctx context.Context) error {
 	default:
 	}
 
-	if err = fa.client.Do(req, res); err != nil {
+	if deadline, ok := ctx.Deadline(); ok {
+		err = fa.client.DoDeadline(req, res, deadline)
+		if errors.Is(err, fasthttp.ErrTimeout) && !time.Now().Before(deadline) {
+			// The deadline of ctx passed, so ctx ends at once: report it
+			// the way every Attacker does.
+			<-ctx.Done()
+			err = ctx.Err()
+		}
+	} else {
+		err = fa.client.Do(req, res)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -99,8 +123,20 @@ func (fa *FastHTTPAttacker) Apply(opts ...FastHTTPAttackerOption) {
 	}
 }
 
+// WithClient sets the client that sends the requests; nil is ignored. A
+// client that leaves MaxIdemponentCallAttempts unset is set to send each
+// request once: fasthttp would otherwise send an idempotent request up to
+// five times within one Attack. The other settings are the caller's; note
+// that MaxConnsPerHost, 512 when unset, fails the Attacks beyond it with
+// fasthttp.ErrNoFreeConns unless MaxConnWaitTimeout is set.
 func WithClient(client *fasthttp.Client) FastHTTPAttackerOption {
 	return func(fh *FastHTTPAttacker) {
+		if client == nil {
+			return
+		}
+		if client.MaxIdemponentCallAttempts <= 0 {
+			client.MaxIdemponentCallAttempts = 1
+		}
 		fh.client = client
 	}
 }
@@ -127,7 +163,8 @@ func WithPrepareFunc(prepare FastHTTPPrepareFunc) FastHTTPAttackerOption {
 
 // WithTimeout sets the read and write timeouts of the client. On the
 // default client, which every FastHTTPAttacker shares, it gives the
-// FastHTTPAttacker a client of its own first.
+// FastHTTPAttacker a client of its own first. To bound the whole Attack,
+// use ultron.Plan.SetAttackTimeout.
 func WithTimeout(t time.Duration) FastHTTPAttackerOption {
 	return func(fh *FastHTTPAttacker) {
 		if fh.client == defaultFastHTTPClient {

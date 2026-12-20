@@ -159,8 +159,10 @@ func (s *StageReport) UnmarshalJSON(b []byte) error {
 }
 
 type distributionJSON[V any] struct {
-	Count     uint64
-	Sum       V
+	Count uint64
+	// Sum is a float for durations too, in nanoseconds: see
+	// Distribution.sum.
+	Sum       float64
 	Min, Max  V
 	Mean      V
 	Quantiles []quantileJSON[V]
@@ -192,7 +194,7 @@ func decodeSketch(b []byte) (*ddsketch.DDSketch, error) {
 
 // marshalDistribution writes a distribution: its count, sum, minimum, maximum
 // and mean, its value at each of qs (at gives it), and its sketch.
-func marshalDistribution[V any](count uint64, sum, min, max, mean V, sketch *ddsketch.DDSketch, qs []float64, at func(float64) V) ([]byte, error) {
+func marshalDistribution[V any](count uint64, sum float64, min, max, mean V, sketch *ddsketch.DDSketch, qs []float64, at func(float64) V) ([]byte, error) {
 	v := distributionJSON[V]{Count: count, Sum: sum, Min: min, Max: max, Mean: mean, Sketch: encodeSketch(sketch)}
 	for _, q := range qs {
 		v.Quantiles = append(v.Quantiles, quantileJSON[V]{q, at(q)})

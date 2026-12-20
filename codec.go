@@ -65,7 +65,7 @@ func encodeControllerMessage(m controllerMessage) *pb.ControllerMessage {
 		return &pb.ControllerMessage{Body: &pb.ControllerMessage_Share{Share: &pb.StageShare{
 			Run: s.run, Stage: int64(s.stage), Model: model, From: int64(s.from), To: int64(s.to),
 			FromRate: s.fromRate, ToRate: s.toRate, MaxVirtualUsers: int64(s.maxVUs), Ramp: int64(s.ramp),
-			ThinkTime: int64(s.thinkTime), AttackTimeout: int64(s.attackTimeout), Elapsed: int64(s.elapsed),
+			ThinkTime: int64(s.thinkTime), AttackTimeout: int64(s.attackTimeout), Elapsed: int64(s.elapsed), Phase: s.phase,
 		}}}
 	case m.stop != nil:
 		return &pb.ControllerMessage{Body: &pb.ControllerMessage_Stop{Stop: &pb.Stop{Abort: m.stop.abort}}}
@@ -94,7 +94,7 @@ func decodeControllerMessage(m *pb.ControllerMessage) (controllerMessage, error)
 			run: s.GetRun(), stage: int(s.GetStage()), open: s.GetModel() == pb.LoadModel_LOAD_MODEL_OPEN,
 			from: int(s.GetFrom()), to: int(s.GetTo()), fromRate: s.GetFromRate(), toRate: s.GetToRate(),
 			maxVUs: int(s.GetMaxVirtualUsers()), ramp: time.Duration(s.GetRamp()), thinkTime: time.Duration(s.GetThinkTime()),
-			attackTimeout: time.Duration(s.GetAttackTimeout()), elapsed: time.Duration(s.GetElapsed()),
+			attackTimeout: time.Duration(s.GetAttackTimeout()), elapsed: time.Duration(s.GetElapsed()), phase: s.GetPhase(),
 		}}, nil
 	case *pb.ControllerMessage_Stop:
 		return controllerMessage{stop: &stopOrder{abort: b.Stop.GetAbort()}}, nil
@@ -117,7 +117,7 @@ func decodeSegment(k *pb.SegmentKey) segmentKey {
 func encodeStatsReport(r *statsReport) *pb.StatsReport {
 	out := &pb.StatsReport{
 		Run: r.run, Seq: r.seq, Covers: int64(r.covers), Warnings: r.warnings, VirtualUsers: int64(r.virtualUsers),
-		StartLag: &pb.LagStats{Count: r.startLag.count, Sum: int64(r.startLag.sum), Max: int64(r.startLag.max)},
+		StartLag: &pb.LagStats{Count: r.startLag.count, Sum: r.startLag.sum, Max: int64(r.startLag.max)},
 	}
 	for k, st := range r.stats {
 		out.Stats = append(out.Stats, &pb.StatsEntry{Segment: encodeSegment(k.segment), Attacker: k.attacker, Step: k.step, Stats: encodeAttackStats(st)})
@@ -136,7 +136,7 @@ func decodeStatsReport(r *pb.StatsReport) (*statsReport, error) {
 	out := &statsReport{
 		run: r.GetRun(), seq: r.GetSeq(), covers: time.Duration(r.GetCovers()), warnings: r.GetWarnings(),
 		virtualUsers: int(r.GetVirtualUsers()), stats: statsSet{}, open: map[segmentKey]*openCounts{},
-		startLag: lagStats{count: lag.GetCount(), sum: time.Duration(lag.GetSum()), max: time.Duration(lag.GetMax())},
+		startLag: lagStats{count: lag.GetCount(), sum: lag.GetSum(), max: time.Duration(lag.GetMax())},
 	}
 	for _, e := range r.GetStats() {
 		st, err := decodeAttackStats(e.GetStats())
@@ -208,7 +208,7 @@ func encodeDistribution(d *Distribution) *pb.Distribution {
 	if d == nil {
 		return nil
 	}
-	return &pb.Distribution{Sketch: encodeSketch(d.sketch), Count: d.count, Sum: int64(d.sum), Min: int64(d.min), Max: int64(d.max)}
+	return &pb.Distribution{Sketch: encodeSketch(d.sketch), Count: d.count, Sum: d.sum, Min: int64(d.min), Max: int64(d.max)}
 }
 
 func decodeDistribution(d *pb.Distribution) (*Distribution, error) {
@@ -219,5 +219,5 @@ func decodeDistribution(d *pb.Distribution) (*Distribution, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Distribution{sketch: sk, count: d.GetCount(), sum: time.Duration(d.GetSum()), min: time.Duration(d.GetMin()), max: time.Duration(d.GetMax())}, nil
+	return &Distribution{sketch: sk, count: d.GetCount(), sum: d.GetSum(), min: time.Duration(d.GetMin()), max: time.Duration(d.GetMax())}, nil
 }

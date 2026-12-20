@@ -25,6 +25,7 @@ type Cluster struct {
 
 	mu    sync.Mutex
 	pipes map[string][]*pipeEnd[workerMessage, controllerMessage]
+	held  map[string]chan struct{} // closed when the Worker's sends resume
 }
 
 func NewCluster() *Cluster {
@@ -52,7 +53,11 @@ func (c *Cluster) Worker(name string, opts ...WorkerOption) WorkerOption {
 			c.mu.Lock()
 			c.pipes[name] = append(c.pipes[name], w)
 			c.mu.Unlock()
-			return w, nil
+			return &heldConn{workerConn: w, held: func() <-chan struct{} {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return c.held[name]
+			}}, nil
 		}
 		for _, o := range opts {
 			o(cfg)
@@ -79,6 +84,36 @@ func (c *Cluster) Clog(name string) {
 	for _, p := range c.pipes[name] {
 		p.clog()
 	}
+}
+
+// Hold delays what the named Worker sends from now on, in order, until the
+// function returned is called: a network that delivers late.
+func (c *Cluster) Hold(name string) (release func()) {
+	ch := make(chan struct{})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.held == nil {
+		c.held = map[string]chan struct{}{}
+	}
+	c.held[name] = ch
+	return func() { close(ch) }
+}
+
+// heldConn is a Worker's conn whose sends wait while the Cluster holds them.
+type heldConn struct {
+	workerConn
+	held func() <-chan struct{}
+}
+
+func (h *heldConn) Send(ctx context.Context, m workerMessage) error {
+	if ch := h.held(); ch != nil {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	return h.workerConn.Send(ctx, m)
 }
 
 // Disconnect closes the connections of the named Worker.

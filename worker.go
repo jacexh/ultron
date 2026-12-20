@@ -314,7 +314,7 @@ func (w *worker) run(ctx context.Context, c workerConn, oneShot bool, welcomed f
 					sched.end()
 				}
 				if m.share.open {
-					sched = &openScheduler{w: w, vus: vus, cursor: newMixCursor(w.seq, 0), tolerance: params.lateTolerance}
+					sched = &openScheduler{w: w, vus: vus, cursor: newMixCursor(w.seq, w.index), tolerance: params.lateTolerance}
 				} else {
 					sched = &closedScheduler{w: w, vus: vus}
 				}
