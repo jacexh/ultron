@@ -40,9 +40,9 @@ const protocolVersion = 1
 // registration is the first message of a Worker.
 type registration struct {
 	protocolVersion int
-	version         string // the ultron version of the Worker
-	fingerprint     string // the Mix fingerprint
-	name            string // the display name of the Worker
+	version         string           // the ultron version of the Worker
+	fingerprint     string           // the Mix fingerprint
+	name            string           // the display name of the Worker
 	attackers       []attackerWeight // the Mix, in order
 }
 
@@ -152,8 +152,8 @@ type stopOrder struct {
 // statsReport carries what a Worker recorded during one report period. The
 // Controller adds it up into cumulative statistics.
 type statsReport struct {
-	run   uint64 // the Run the statistics belong to
-	seq   uint64 // 1, 2, 3, ... per connection
+	run uint64 // the Run the statistics belong to
+	seq uint64 // 1, 2, 3, ... per connection
 	// covers is the length of the period the report covers.
 	covers time.Duration
 	stats  statsSet

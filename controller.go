@@ -179,7 +179,7 @@ func (c *controller) serve(ctx context.Context, l listener) {
 	for {
 		var (
 			runTick, waitC, exitC, abortWaitC, finalizeC <-chan time.Time
-			aborted, waitDone                           <-chan struct{}
+			aborted, waitDone                            <-chan struct{}
 		)
 		if r := c.run; r != nil {
 			runTick, exitC, abortWaitC, finalizeC, aborted = r.ticker.C, timerC(r.exit), timerC(r.abortWait), timerC(r.finalize), r.aborted

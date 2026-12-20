@@ -298,21 +298,21 @@ func WithLossTimeout(d time.Duration) Option {
 // configuration file; everything is configured through opts.
 func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	cfg := config{
-		reportInterval:  defaultReportInterval,
-		quantiles:       defaultQuantiles,
-		outputTimeout:   defaultOutputTimeout,
-		lateTolerance:   defaultLateTolerance,
-		abortTimeout:    defaultAbortTimeout,
-		finalize:        defaultFinalizeTimeout,
-		startLagLimit:   defaultStartLagLimit,
-		thresholdGrace:  defaultThresholdGrace,
-		stepLimit:       defaultStepLimit,
-		categoryLimit:   defaultCategoryLimit,
-		metricLimit:     defaultMetricLimit,
-		cleanupTimeout:  defaultCleanupTimeout,
-		minWorkers:      defaultMinWorkers,
-		workerWait:      defaultWorkerWait,
-		lossTimeout:     defaultLossTimeout,
+		reportInterval: defaultReportInterval,
+		quantiles:      defaultQuantiles,
+		outputTimeout:  defaultOutputTimeout,
+		lateTolerance:  defaultLateTolerance,
+		abortTimeout:   defaultAbortTimeout,
+		finalize:       defaultFinalizeTimeout,
+		startLagLimit:  defaultStartLagLimit,
+		thresholdGrace: defaultThresholdGrace,
+		stepLimit:      defaultStepLimit,
+		categoryLimit:  defaultCategoryLimit,
+		metricLimit:    defaultMetricLimit,
+		cleanupTimeout: defaultCleanupTimeout,
+		minWorkers:     defaultMinWorkers,
+		workerWait:     defaultWorkerWait,
+		lossTimeout:    defaultLossTimeout,
 	}
 	for _, opt := range opts {
 		opt(&cfg)
