@@ -147,12 +147,11 @@ func (ha *HTTPAttacker) Fire(ctx context.Context) error {
 		return res.Body.Close()
 	}
 	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
 	ha.countReceived(ctx, int64(len(body)))
 	if err != nil {
 		return err
 	}
-
-	res.Body.Close()
 
 	for _, check := range ha.checkFuncs {
 		if err = check(ctx, res, body); err != nil {

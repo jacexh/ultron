@@ -2,6 +2,7 @@ package ultron_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,36 @@ func TestHTTPAttackerFailsOnBadStatusCode(t *testing.T) {
 		if err := attacker.Fire(context.Background()); (err != nil) != wantErr {
 			t.Errorf("GET %s: err = %v, want error: %v", path, err, wantErr)
 		}
+	}
+}
+
+// failingBody is a response body whose reads fail; it records being closed.
+type failingBody struct{ closed bool }
+
+func (b *failingBody) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+func (b *failingBody) Close() error             { b.closed = true; return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHTTPAttackerClosesTheBodyWhenReadingItFails(t *testing.T) {
+	body := &failingBody{}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: body, Request: r}, nil
+	})}
+	attacker := ultron.NewHTTPAttacker("http",
+		ultron.WithClient(client),
+		ultron.WithPrepareFunc(func(context.Context) (*http.Request, error) {
+			return http.NewRequest(http.MethodGet, "http://example.invalid/", nil)
+		}),
+		ultron.WithCheckFuncs(ultron.CheckHTTPStatusCode),
+	)
+	if err := attacker.Fire(context.Background()); err == nil {
+		t.Error("Fire succeeded, want the read error")
+	}
+	if !body.closed {
+		t.Error("the response body was not closed")
 	}
 }
 
