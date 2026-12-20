@@ -130,7 +130,8 @@ type (
 	}
 	workerDoc struct {
 		ultron.WorkerStatus
-		Status string
+		Status      string
+		LeaveReason string
 	}
 	workersDoc struct {
 		Online []workerDoc
@@ -602,5 +603,123 @@ func TestStoppingAbortsTheRunInProgress(t *testing.T) {
 	}
 	if status, body := call(t, srv, http.MethodPost, "/api/v1/run/stop", nil); status != http.StatusConflict {
 		t.Errorf("stopping a finished Run: status %d: %s; want 409", status, body)
+	}
+}
+
+func TestWorkerListShowsWhoIsOnlineAndWhoLeftTheRun(t *testing.T) {
+	cluster := ultron.NewCluster()
+	srv := residentServer(t, nil, cluster.Controller(), ultron.WithWorkerWaitTimeout(100*time.Millisecond))
+	endless := map[string]any{"Name": "endless", "Stages": []any{map[string]any{"Load": map[string]any{"Model": "closed", "Concurrency": 4}}}}
+
+	// No Worker: no Mix yet, and no Run.
+	var d defaultsDoc
+	get(t, srv, "/api/v1/defaults", &d)
+	if len(d.Mix) != 0 {
+		t.Errorf("Mix without Workers = %+v, want none", d.Mix)
+	}
+	status, body := call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": endless})
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "timed out waiting") {
+		t.Errorf("POST /api/v1/run without Workers: status %d: %s; want 503", status, body)
+	}
+
+	stream := subscribe(t, srv)
+	mix := restMix()
+	startWorker(t, cluster, mix, "w1")
+	stopW2, _ := startWorker(t, cluster, mix, "w2")
+	workers := func() workersDoc {
+		var ws workersDoc
+		get(t, srv, "/api/v1/workers", &ws)
+		return ws
+	}
+	eventually(t, "two ready Workers", func() bool {
+		ws := workers()
+		return len(ws.Online) == 2 && ws.Online[0].Status == "ready" && ws.Online[1].Status == "ready"
+	})
+	get(t, srv, "/api/v1/defaults", &d)
+	if len(d.Mix) != 2 || d.Mix[0].Name != "login" || d.Mix[1].Weight != 3 {
+		t.Errorf("Mix of the Workers = %+v, want login×1, browse×3", d.Mix)
+	}
+
+	if status, body := call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": endless, "expectedWorkers": 2}); status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/run: status %d: %s", status, body)
+	}
+	eventually(t, "both Workers running two Virtual Users each", func() bool {
+		ws := workers()
+		return len(ws.Online) == 2 && ws.Online[0].Status == "running" && ws.Online[0].VirtualUsers == 2 &&
+			ws.Online[1].Status == "running" && ws.Online[1].VirtualUsers == 2
+	})
+
+	stopW2()
+	events := stream.until(t, "w2 leaving", func(e sseEvent) bool {
+		return e.name == "event" && decode[ultron.Event](t, e).Kind == ultron.EventWorkerLeft
+	})
+	if e := decode[ultron.Event](t, events[len(events)-1]); e.Worker == nil || e.Worker.Name != "w2" {
+		t.Errorf("worker left event = %+v, want w2", e)
+	}
+	eventually(t, "w2 to have left", func() bool { return len(workers().Left) == 1 })
+	ws := workers()
+	if len(ws.Online) != 1 || ws.Online[0].Name != "w1" || ws.Online[0].Status != "running" {
+		t.Errorf("online = %+v, want w1 running", ws.Online)
+	}
+	left := ws.Left[0]
+	if left.Name != "w2" || left.Index == ws.Online[0].Index || left.Status != "left" || left.LeaveTime.IsZero() || left.LeaveReason != "disconnected" {
+		t.Errorf("left = %+v, want w2, left at some time, disconnected", left)
+	}
+
+	if status, body := call(t, srv, http.MethodPost, "/api/v1/run/stop", nil); status != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/run/stop: status %d: %s", status, body)
+	}
+	eventually(t, "the end of the Run", func() bool {
+		var st runState
+		get(t, srv, "/api/v1/run", &st)
+		return st.State == "finished"
+	})
+	ws = workers()
+	if len(ws.Online) != 1 || ws.Online[0].Status != "ready" || ws.Online[0].VirtualUsers != 0 || len(ws.Left) != 1 {
+		t.Errorf("after the Run: online %+v, left %+v; want w1 ready, w2 still listed as left", ws.Online, ws.Left)
+	}
+}
+
+func TestControllerServesMetricsAndMountsTheWebInterfaceAtTheRoot(t *testing.T) {
+	srv := residentServer(t, nil, ultron.WithMix(restMix()))
+	stream := subscribe(t, srv)
+	localWorkerOnline(t, stream)
+	if status, body := call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": twoStagePlan()}); status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/run: status %d: %s", status, body)
+	}
+	stream.until(t, "the end of the Run", isState("finished"))
+
+	status, body := call(t, srv, http.MethodGet, "/metrics", nil)
+	if status != http.StatusOK || !strings.Contains(string(body), `ultron_attacks_total{attacker="login",stage="1"}`) {
+		t.Errorf("GET /metrics: status %d:\n%s", status, body)
+	}
+
+	resp, err := srv.Client().Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		t.Errorf("GET /: status %d, %s; want the Web interface", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	resp, err = srv.Client().Get(srv.URL + "/api/v1/nothing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || resp.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("GET /api/v1/nothing: status %d, %s; want a JSON 404", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}
+
+func TestControllerRefusesRequestsUntilItServes(t *testing.T) {
+	ctl, err := ultron.NewController(nil, ultron.WithMix(restMix()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(ctl)
+	defer srv.Close()
+	if status, body := call(t, srv, http.MethodGet, "/api/v1/run", nil); status != http.StatusServiceUnavailable {
+		t.Errorf("GET /api/v1/run before Serve: status %d: %s; want 503", status, body)
 	}
 }
