@@ -76,12 +76,12 @@ export function LoadCurve({ stages, selected, onSelect, now, preview, height = 1
         )}
         {now !== undefined && (
           <div aria-hidden className="absolute bottom-0 top-0 w-px bg-foreground" style={{ left: pct(Math.min(now, t)) }}>
-            <span className="now-dot absolute -left-[4px] -top-1 size-[9px] rounded-full bg-foreground" />
-            <span className="num absolute left-2 top-[-6px] whitespace-nowrap text-xs font-semibold">now</span>
+            <span className="now-dot absolute -top-1 left-1/2 size-2 -translate-x-1/2 rounded-full bg-foreground" />
+            <span className="num absolute left-2 -top-1.5 whitespace-nowrap text-xs font-semibold">now</span>
           </div>
         )}
       </div>
-      <div aria-hidden className="num relative mt-1 h-4 text-[11px] text-muted">
+      <div aria-hidden className="num relative mt-1 h-4 text-xs text-muted">
         <span className="absolute left-0">0</span>
         {ends.map((e, i) => (
           <span key={i} className={`absolute whitespace-nowrap ${i === ends.length - 1 ? '-translate-x-full' : '-translate-x-1/2'}`} style={{ left: pct(e) }}>

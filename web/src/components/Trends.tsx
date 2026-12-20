@@ -103,7 +103,7 @@ function Chart({ data, value, domain, format, limits, area, danger, showX }: Cha
 
 function Metric({ title, now, unit, label, results, children }: { title: ReactNode; now: string; unit: string; label: string; results: ThresholdResult[]; children: ReactNode }) {
   return (
-    <section aria-label={label} className="grid items-center gap-x-6 gap-y-3 border-b border-separator py-4 last:border-b-0 lg:grid-cols-[240px_1fr]">
+    <section aria-label={label} className="grid items-center gap-x-6 gap-y-3 border-b border-separator py-4 last:border-b-0 lg:grid-cols-metric">
       <div className="flex flex-col gap-2">
         <div className="text-sm text-muted">{title}</div>
         <div className="num text-3xl font-semibold leading-none">

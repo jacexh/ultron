@@ -109,7 +109,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
   const attackers: [string, string][] = [['', 'All attackers'], ...defaults.mix.map((m): [string, string] => [m.Name, m.Name])]
   const conditions = conditionOptions(form.thresholds.map((t) => t.condition))
   const scopes: ['all' | `${number}`, string][] = [['all', 'Every stage'], ...form.stages.map((s, i): [`${number}`, string] => [`${s.key}`, `Stage ${i + 1}`])]
-  const cols = 'grid items-center gap-3 sm:grid-cols-[64px_1.4fr_1.2fr_1fr_1fr_auto]'
+  const cols = 'grid items-center gap-3 sm:grid-cols-stages'
 
   const start = async () => {
     setPending(true)
@@ -146,7 +146,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
             <span>Target</span>
             <span>Length</span>
             <span>Of which ramp</span>
-            <span className="w-[72px]" />
+            <span className="w-18" />
           </div>
           {form.stages.map((s, i) => (
             <div key={s.key} className={cols}>
@@ -162,7 +162,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
               <Num ariaLabel={`Stage ${i + 1} ramp`} unit="s" value={s.rampSeconds} onChange={(rampSeconds) => editStage(s.key, { rampSeconds })} />
               <Button
                 aria-label={`Remove stage ${i + 1}`}
-                className="w-[72px]"
+                className="w-18"
                 isDisabled={form.stages.length === 1}
                 size="sm"
                 variant="ghost"
@@ -194,7 +194,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
               const n = i + 1
               const anyAttacker = t.condition === 'dropped_ratio' || t.condition === 'no_warnings'
               return (
-                <div key={t.key} className="grid items-center gap-3 lg:grid-cols-[1fr_1.1fr_1.3fr_1fr_auto_auto]">
+                <div key={t.key} className="grid items-center gap-3 lg:grid-cols-thresholds">
                   <Pick ariaLabel={`Threshold ${n} applies to`} options={scopes} value={t.scope === 'all' ? 'all' : `${t.scope}`} onChange={(v) => editThreshold(t.key, { scope: v === 'all' ? 'all' : Number(v) })} />
                   <Pick ariaLabel={`Threshold ${n} attacker`} isDisabled={anyAttacker} options={attackers} value={anyAttacker ? '' : t.attacker} onChange={(attacker) => editThreshold(t.key, { attacker })} />
                   <Pick ariaLabel={`Threshold ${n} condition`} options={conditions} value={t.condition} onChange={(condition) => editThreshold(t.key, { condition })} />
@@ -254,7 +254,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
       {error && <Problem text={error} title="The run did not start" />}
 
       <div className="flex flex-wrap items-center justify-between gap-4 border-t border-separator pt-5">
-        <Typography className="max-w-[70ch]" color="muted" type="body-sm">
+        <Typography className="max-w-prose" color="muted" type="body-sm">
           {bounded ? `${span(layout(stages).total)} in total. ` : 'Runs until it is stopped. '}
           {online} {online === 1 ? 'worker' : 'workers'} online{online < wanted ? `; the run waits for ${wanted - online} more` : ''}.
         </Typography>
