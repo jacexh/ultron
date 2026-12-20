@@ -1,10 +1,5 @@
-go 1.22
+go 1.25
 
-use (
-	.
-	./attacker/fastattacker
-	./attacker/jsonrpc
-	./attacker/mqtt
-	./example
-	./handler/influxdbv1
-)
+// The sub-modules (attacker/*, handler/influxdbv1, example) still target v2
+// and are left out of the workspace until they are ported to v3.
+use .
