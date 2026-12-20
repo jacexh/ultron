@@ -84,8 +84,8 @@ func call(t *testing.T, srv *httptest.Server, method, path string, body any) (in
 	return resp.StatusCode, b
 }
 
-// get is call for a GET that must succeed, decoding the body into v.
-func get(t *testing.T, srv *httptest.Server, path string, v any) {
+// getJSON is call for a GET that must succeed, decoding the body into v.
+func getJSON(t *testing.T, srv *httptest.Server, path string, v any) {
 	t.Helper()
 	status, b := call(t, srv, http.MethodGet, path, nil)
 	if status != http.StatusOK {
@@ -166,7 +166,7 @@ func TestResidentControllerStartsWithNoRunAndOffersItsDefaultPlanAndMix(t *testi
 	srv := residentServer(t, plan, ultron.WithMix(restMix()), ultron.WithExpectedWorkers(1))
 
 	var st runState
-	get(t, srv, "/api/v1/run", &st)
+	getJSON(t, srv, "/api/v1/run", &st)
 	if st.State != "idle" || st.Plan != nil || st.Report != nil {
 		t.Errorf("state = %+v, want idle without Plan or Report", st)
 	}
@@ -175,7 +175,7 @@ func TestResidentControllerStartsWithNoRunAndOffersItsDefaultPlanAndMix(t *testi
 	}
 
 	var d defaultsDoc
-	get(t, srv, "/api/v1/defaults", &d)
+	getJSON(t, srv, "/api/v1/defaults", &d)
 	if d.Plan == nil || d.Plan.Name != "default" || len(d.Plan.Stages) != 1 {
 		t.Fatalf("default Plan = %+v", d.Plan)
 	}
@@ -196,7 +196,7 @@ func TestResidentControllerStartsWithNoRunAndOffersItsDefaultPlanAndMix(t *testi
 	// Local: the in-process Worker is online and waits for a Run.
 	eventually(t, "the local Worker", func() bool {
 		var ws workersDoc
-		get(t, srv, "/api/v1/workers", &ws)
+		getJSON(t, srv, "/api/v1/workers", &ws)
 		return len(ws.Online) == 1 && ws.Online[0].Name == "local" && ws.Online[0].Status == "ready" && len(ws.Left) == 0
 	})
 }
@@ -204,7 +204,7 @@ func TestResidentControllerStartsWithNoRunAndOffersItsDefaultPlanAndMix(t *testi
 func TestResidentControllerWithoutDefaultPlanOffersNone(t *testing.T) {
 	srv := residentServer(t, nil, ultron.WithMix(restMix()))
 	var d defaultsDoc
-	get(t, srv, "/api/v1/defaults", &d)
+	getJSON(t, srv, "/api/v1/defaults", &d)
 	if d.Plan != nil {
 		t.Errorf("default Plan = %+v, want none", d.Plan)
 	}
@@ -450,7 +450,7 @@ func TestSubmittedPlanRunsToItsEndWhileTheStreamFollowsIt(t *testing.T) {
 	}
 
 	var st runState
-	get(t, srv, "/api/v1/run", &st)
+	getJSON(t, srv, "/api/v1/run", &st)
 	if st.State != "finished" || st.Report.Total.Attacks != final.Total.Attacks || !st.Report.EndTime.Equal(final.EndTime) {
 		t.Errorf("GET /api/v1/run after the end = %s, %d Attacks; want finished, %d", st.State, st.Report.Total.Attacks, final.Total.Attacks)
 	}
@@ -539,7 +539,7 @@ func TestInvalidSubmissionsAreRefusedWithTheirReason(t *testing.T) {
 		})
 	}
 	var st runState
-	get(t, srv, "/api/v1/run", &st)
+	getJSON(t, srv, "/api/v1/run", &st)
 	if st.State != "idle" {
 		t.Errorf("state after refused submissions = %s, want idle", st.State)
 	}
@@ -613,7 +613,7 @@ func TestWorkerListShowsWhoIsOnlineAndWhoLeftTheRun(t *testing.T) {
 
 	// No Worker: no Mix yet, and no Run.
 	var d defaultsDoc
-	get(t, srv, "/api/v1/defaults", &d)
+	getJSON(t, srv, "/api/v1/defaults", &d)
 	if len(d.Mix) != 0 {
 		t.Errorf("Mix without Workers = %+v, want none", d.Mix)
 	}
@@ -628,14 +628,14 @@ func TestWorkerListShowsWhoIsOnlineAndWhoLeftTheRun(t *testing.T) {
 	stopW2, _ := startWorker(t, cluster, mix, "w2")
 	workers := func() workersDoc {
 		var ws workersDoc
-		get(t, srv, "/api/v1/workers", &ws)
+		getJSON(t, srv, "/api/v1/workers", &ws)
 		return ws
 	}
 	eventually(t, "two ready Workers", func() bool {
 		ws := workers()
 		return len(ws.Online) == 2 && ws.Online[0].Status == "ready" && ws.Online[1].Status == "ready"
 	})
-	get(t, srv, "/api/v1/defaults", &d)
+	getJSON(t, srv, "/api/v1/defaults", &d)
 	if len(d.Mix) != 2 || d.Mix[0].Name != "login" || d.Mix[1].Weight != 3 {
 		t.Errorf("Mix of the Workers = %+v, want login×1, browse×3", d.Mix)
 	}
@@ -671,7 +671,7 @@ func TestWorkerListShowsWhoIsOnlineAndWhoLeftTheRun(t *testing.T) {
 	}
 	eventually(t, "the end of the Run", func() bool {
 		var st runState
-		get(t, srv, "/api/v1/run", &st)
+		getJSON(t, srv, "/api/v1/run", &st)
 		return st.State == "finished"
 	})
 	ws = workers()
