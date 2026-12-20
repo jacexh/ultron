@@ -141,6 +141,22 @@ func main() {
 	}
 
 	time.Sleep(*warmup)
+	// Every 10ms during the window, a goroutine measures how long it waits
+	// for a CPU once woken by a timer (wakeLag) and once it yields
+	// (yieldLag): how long ultron's own goroutines may wait to run.
+	var wakeLag, yieldLag time.Duration
+	probed := make(chan struct{})
+	go func() {
+		defer close(probed)
+		for end := time.Now().Add(*window); time.Now().Before(end); {
+			start := time.Now()
+			time.Sleep(10 * time.Millisecond)
+			woke := time.Now()
+			wakeLag = max(wakeLag, woke.Sub(start)-10*time.Millisecond)
+			runtime.Gosched()
+			yieldLag = max(yieldLag, time.Since(woke))
+		}
+	}()
 	if *mutexProfile != "" {
 		runtime.SetMutexProfileFraction(100)
 	}
@@ -159,6 +175,7 @@ func main() {
 	a, from := fired(), time.Now()
 	time.Sleep(*window)
 	b, to := fired(), time.Now()
+	<-probed
 	if *cpuProfile != "" {
 		pprof.StopCPUProfile()
 	}
@@ -176,8 +193,8 @@ func main() {
 			tps = throughput(report, from, to)
 		}
 	}
-	fmt.Printf("RESULT raw=%v counter=%s procs=%d users=%d sleep=%s tps=%.0f goroutines=%d report_attacks=%d\n",
-		*raw, counter, *procs, *users, sleep, tps, goroutines, attacks)
+	fmt.Printf("RESULT raw=%v counter=%s procs=%d users=%d sleep=%s tps=%.0f goroutines=%d report_attacks=%d wake_lag=%s yield_lag=%s\n",
+		*raw, counter, *procs, *users, sleep, tps, goroutines, attacks, wakeLag.Round(time.Millisecond), yieldLag.Round(time.Millisecond))
 }
 
 // throughput is the Throughput of the time points of r cut between from and
