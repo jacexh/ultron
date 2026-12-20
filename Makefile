@@ -33,3 +33,14 @@ proto:
 		--go_out=. --go_opt=module=github.com/jacexh/ultron/v3 \
 		--go-grpc_out=. --go-grpc_opt=module=github.com/jacexh/ultron/v3 \
 		proto/ultron/v3/ultron.proto
+
+# The Web interface: its source is in web/, its build output in
+# internal/webui/dist, committed and embedded so that building the module
+# needs no Node. Both need Node and pnpm.
+.PHONY: web
+web:
+	cd web && pnpm install --frozen-lockfile && pnpm build
+
+.PHONY: web-check
+web-check:
+	cd web && pnpm install --frozen-lockfile && pnpm lint && pnpm typecheck && pnpm test

@@ -1,0 +1,28 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss";
+@import "@heroui/styles";
+
+/* Archivo, self-hosted: the variable font with its width axis, Latin only
+   since the interface is in English. */
+@font-face {
+  font-family: "Archivo Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  src: url("@fontsource-variable/archivo/files/archivo-latin-wdth-normal.woff2") format("woff2-variations");
+}
+
+/* One family. Archivo's width axis does the work: normal width for prose,
+   narrower for headings and figures, so dense numbers stay readable; the
+   word mark is wide and extra bold. */
+@theme {
+  --font-sans: "Archivo Variable", "Helvetica Neue", Arial, sans-serif;
+}
+.display { font-stretch: 86%; font-weight: 650; letter-spacing: -0.01em; }
+.num { font-variant-numeric: tabular-nums; font-stretch: 90%; }
+.brand { font-stretch: 125%; font-weight: 800; letter-spacing: -0.02em; }
+
+@keyframes now-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(1.7); } }
+.now-dot { animation: now-pulse 2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .now-dot { animation: none; } }

@@ -1,38 +1,55 @@
 package ultron
 
 import (
+	"bytes"
+	"io/fs"
 	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/jacexh/ultron/v3/internal/webui"
 )
 
 // webUI returns the handler of the Web interface, which the Controller
-// serves at / (every path outside /api/ and /metrics).
-//
-// This is the mount point of the embedded Web interface: its build output
-// is to be embedded with go:embed and served from here, falling back to its
-// index.html for the paths of the single-page application. Until then, /
-// serves a page that points to the REST interface.
+// serves at / (every path outside /api/ and /metrics): the build output
+// embedded in internal/webui. Paths that name no file get its index.html,
+// so that the single-page application routes them, except under /assets/,
+// where only the build's own files are.
 func webUI() http.Handler {
+	files := webui.FS()
+	index, err := fs.ReadFile(files, "index.html")
+	if err != nil {
+		panic("ultron: the Web interface has no index.html: " + err.Error())
+	}
+	serveIndex := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(index))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			return
 		}
-		if r.URL.Path != "/" {
+		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if name == "" || name == "index.html" {
+			serveIndex(w, r)
+			return
+		}
+		if st, err := fs.Stat(files, name); err == nil && !st.IsDir() {
+			if strings.HasPrefix(name, "assets/") {
+				// Their names carry a hash of their content.
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
+			http.ServeFileFS(w, r, files, name)
+			return
+		}
+		if strings.HasPrefix(name, "assets/") {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(placeholderPage))
+		serveIndex(w, r)
 	})
 }
-
-const placeholderPage = `<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>ultron</title></head>
-<body>
-<h1>ultron</h1>
-<p>This Controller serves its REST interface under <a href="/api/v1/openapi.json">/api/v1/</a> and its metrics at <a href="/metrics">/metrics</a>.</p>
-</body>
-</html>
-`
