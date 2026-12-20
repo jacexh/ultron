@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -362,6 +364,107 @@ func TestPrometheusOutputExposesCountersQuantilesAndCurrentLevels(t *testing.T) 
 		}
 		if got := one(t, samples, "ultron_workers_online", nil); got != 1 {
 			t.Errorf("workers online = %v, want 1", got)
+		}
+	})
+}
+
+// section returns the lines of out from the first line containing from, up
+// to the next line containing until (or the end).
+func section(t *testing.T, out, from, until string) []string {
+	t.Helper()
+	lines := strings.Split(out, "\n")
+	for i, l := range lines {
+		if !strings.Contains(l, from) {
+			continue
+		}
+		for j := i + 1; j < len(lines); j++ {
+			if until != "" && strings.Contains(lines[j], until) {
+				return lines[i:j]
+			}
+		}
+		return lines[i:]
+	}
+	t.Fatalf("no line containing %q in:\n%s", from, out)
+	return nil
+}
+
+// fieldsOf returns the fields of the first line whose first field is name.
+func fieldsOf(t *testing.T, lines []string, name string) []string {
+	t.Helper()
+	for _, l := range lines {
+		if f := strings.Fields(l); len(f) > 0 && f[0] == name {
+			return f
+		}
+	}
+	t.Fatalf("no row %q in:\n%s", name, strings.Join(lines, "\n"))
+	return nil
+}
+
+func TestConsoleOutputPrintsTheStatusPeriodicallyAndASummaryByStage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		report := runLocal(t, shopPlan(), shopMix(),
+			ultron.WithOutput(ultron.NewConsoleOutput(&out, ultron.ConsoleEvery(2*time.Second))),
+			ultron.WithQuantiles(0.5, 0.99),
+			ultron.WithStepLimit(1))
+		text := out.String()
+
+		// The status every 2s of time points: at 2s in Stage 0, at 4s in
+		// Stage 1, with the Attacks so far and the current figures.
+		status := section(t, text, "[2s]", "[4s]")
+		if !strings.Contains(status[0], "Stage 0") {
+			t.Errorf("status at 2s: %q, want Stage 0", status[0])
+		}
+		var login2s uint64
+		for _, p := range report.TimeSeries[:2] {
+			login2s += p.Attackers[1].Attacks
+		}
+		if f := fieldsOf(t, status, "login"); f[1] != strconv.FormatUint(login2s, 10) {
+			t.Errorf("login at 2s: %v, want %d Attacks", f, login2s)
+		}
+		if !strings.Contains(section(t, text, "[4s]", "")[0], "Stage 1") {
+			t.Errorf("no status at 4s in Stage 1")
+		}
+		if got := regexp.MustCompile(`(?m)^\[\w+\] Stage`).FindAllString(text, -1); len(got) != 2 {
+			t.Errorf("status printed %d times, want at 2s and 4s:\n%s", len(got), text)
+		}
+
+		// Warnings as they happen.
+		if !strings.Contains(text, "warning: ") || !strings.Contains(text, "(other)") {
+			t.Errorf("no warning about the Step limit in:\n%s", text)
+		}
+
+		// The summary: each Stage, its segments, a row per Attacker and
+		// Step with the configured quantiles, and the Failure categories.
+		summary := section(t, text, "Run \"shop\" completed", "")
+		stage0 := section(t, strings.Join(summary, "\n"), "Stage 0", "Stage 1")
+		if !strings.Contains(stage0[0], "Closed Model") || !strings.Contains(stage0[0], "Concurrency 2") {
+			t.Errorf("stage 0 header %q", stage0[0])
+		}
+		steady := section(t, strings.Join(stage0, "\n"), "Steady", "")
+		header := fieldsOf(t, steady, "ATTACKER")
+		if !slices.Contains(header, "P50") || !slices.Contains(header, "P99") || slices.Contains(header, "P90") {
+			t.Errorf("header %v, want the configured quantiles", header)
+		}
+		want := segmentRow(t, report.Stages[0].Steady, "checkout")
+		row := fieldsOf(t, steady, "checkout")
+		if row[1] != strconv.FormatUint(want.Attacks, 10) || row[2] != strconv.FormatUint(want.Failures, 10) {
+			t.Errorf("checkout row %v, want %d Attacks, %d Failures", row, want.Attacks, want.Failures)
+		}
+		if pay := fieldsOf(t, steady, "(other)"); pay[1] != strconv.FormatUint(want.Steps[1].Count, 10) {
+			t.Errorf("Step row %v, want %d", pay, want.Steps[1].Count)
+		}
+		if !slices.ContainsFunc(steady, func(l string) bool {
+			return strings.Contains(l, "card declined") && strings.Contains(l, strconv.FormatUint(want.FailureCategories[0].Count, 10))
+		}) {
+			t.Errorf("no Failure category in:\n%s", strings.Join(steady, "\n"))
+		}
+		if len(section(t, strings.Join(summary, "\n"), "Stage 1", "")) == 0 {
+			t.Error("no Stage 1")
+		}
+		total := fieldsOf(t, summary, "Total:")
+		if total[1] != strconv.FormatUint(report.Total.Attacks, 10) {
+			t.Errorf("total line %v, want %d Attacks", total, report.Total.Attacks)
 		}
 	})
 }
