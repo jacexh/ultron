@@ -121,6 +121,29 @@ describe('plan form', () => {
     expect(field('Plan name')).toHaveValue('example')
   })
 
+  it('keeps the edits through a visit to the Workers page', async () => {
+    open(new FakeBackend())
+    await screen.findByRole('heading', { name: 'Plan a run' })
+    await setNumber('Stage 1 target', '80')
+    await userEvent.click(screen.getByRole('tab', { name: /Workers/ }))
+    await screen.findByRole('heading', { name: 'Workers' })
+    await userEvent.click(screen.getByRole('tab', { name: /Run/ }))
+    expect(await screen.findByRole('heading', { name: 'Plan a run' })).toBeInTheDocument()
+    expect(field('Stage 1 target')).toHaveValue('80')
+  })
+
+  it('stays on Plan another run, with its edits, through a visit to the Workers page', async () => {
+    open(new FakeBackend({ run: finishedRun }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Plan another run' }))
+    await screen.findByRole('heading', { name: 'Plan a run' })
+    await setNumber('Stage 1 target', '80')
+    await userEvent.click(screen.getByRole('tab', { name: /Workers/ }))
+    await screen.findByRole('heading', { name: 'Workers' })
+    await userEvent.click(screen.getByRole('tab', { name: /Run/ }))
+    expect(await screen.findByRole('heading', { name: 'Plan a run' })).toBeInTheDocument()
+    expect(field('Stage 1 target')).toHaveValue('80')
+  })
+
   it('gives way to the Run page when a Run starts', async () => {
     const backend = new FakeBackend()
     open(backend)
