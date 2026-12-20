@@ -3,6 +3,7 @@ package ultron_test
 import (
 	"context"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -206,5 +207,114 @@ func TestOpenModelStartsSlightlyLateAttacksAtOnceAndDropsVeryLateOnes(t *testing
 		if len(warnings) != 1 || !strings.Contains(warnings[0], "worker 0") || !strings.Contains(warnings[0], "Start Lag") {
 			t.Errorf("warnings = %q, want one about the Start Lag of worker 0", warnings)
 		}
+	})
+}
+
+func sorted(ds []time.Duration) []time.Duration {
+	slices.Sort(ds)
+	return ds
+}
+
+func TestSwitchingFromClosedToOpenModelRampsFromZeroWhileTheClosedAttacksFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Stage 0: 2 Virtual Users, Attacks of 1.5s, until 2s: Attacks start
+		// at 0 and 1.5s; the second ones complete at 3s, in Stage 1, and
+		// still belong to Stage 0. Then those Virtual Users stop.
+		// Stage 1 (2s..5.9s) ramps the rate 0 → 4/s over 2s right away:
+		// t² Attacks by t, so they start at √n s for n = 0..3, then 4 per
+		// second from 2s.
+		var start time.Time
+		a, times := startTimes("a", &start, 1500*time.Millisecond)
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2}, Exit: ultron.ExitAfter(2 * time.Second)},
+			ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 4, Ramp: 2 * time.Second}, Exit: ultron.ExitAfter(3900 * time.Millisecond)},
+		)
+		start = time.Now()
+		report := runLocal(t, plan, mixOf(a))
+
+		want := []time.Duration{0, 0, 1500 * time.Millisecond, 1500 * time.Millisecond}
+		for n := range 4 {
+			want = append(want, 2*time.Second+time.Duration(math.Sqrt(float64(n))*float64(time.Second)))
+		}
+		for k := range 8 {
+			want = append(want, 4*time.Second+time.Duration(k)*250*time.Millisecond)
+		}
+		assertTimes(t, sorted(times()), sorted(want))
+
+		s0, s1 := report.Stages[0], report.Stages[1]
+		if s0.Steady.Total.Attacks != 4 || !s0.Steady.Final || s0.Steady.Dropped != nil {
+			t.Errorf("stage 0 Steady = %+v; want 4 Attacks, final, no Dropped", s0.Steady)
+		}
+		if row := segmentRow(t, s0.Steady, "a"); row.ResponseTime != nil {
+			t.Errorf("Closed Model row has a Response Time %+v, want none", row.ResponseTime)
+		}
+		if s1.Ramp.Total.Attacks != 4 || s1.Steady.Total.Attacks != 8 || s1.Steady.Dropped.Total != 0 {
+			t.Errorf("stage 1 Ramp, Steady = %+v, %+v; want 4 and 8 Attacks, none Dropped", s1.Ramp, s1.Steady)
+		}
+		// Over the whole Run, Closed Model Attacks contribute their Service
+		// Time as Response Time.
+		if rt := attackerRow(t, report, "a").ResponseTime; rt == nil || rt.Count() != 16 {
+			t.Errorf("Run Response Time = %+v, want 16 values", rt)
+		}
+	})
+}
+
+func TestSwitchingFromOpenToClosedModelRampsFromZeroWhileTheOpenAttacksFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Stage 0: 2 per second until 2.1s, Attacks of 0.9s: they start at
+		// 0, 0.5, ..., 2s and all belong to Stage 0. Stage 1 (2.1s..4.95s)
+		// ramps 0 → 2 Virtual Users over 2s: one joins at 3.1s (Attacks at
+		// 3.1, 4.0 and 4.9s), the other at 4.1s.
+		var start time.Time
+		a, times := startTimes("a", &start, 900*time.Millisecond)
+		plan := planOf(
+			ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 2}, Exit: ultron.ExitAfter(2100 * time.Millisecond)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2, Ramp: 2 * time.Second}, Exit: ultron.ExitAfter(2850 * time.Millisecond)},
+		)
+		start = time.Now()
+		report := runLocal(t, plan, mixOf(a))
+
+		ms := func(v ...int) []time.Duration {
+			var out []time.Duration
+			for _, x := range v {
+				out = append(out, time.Duration(x)*time.Millisecond)
+			}
+			return out
+		}
+		assertTimes(t, sorted(times()), ms(0, 500, 1000, 1500, 2000, 3100, 4000, 4100, 4900))
+		s0, s1 := report.Stages[0], report.Stages[1]
+		if s0.Steady.Total.Attacks != 5 || !s0.Steady.Final {
+			t.Errorf("stage 0 Steady = %+v, want 5 Attacks, final", s0.Steady)
+		}
+		if s1.Ramp.Total.Attacks != 2 || s1.Steady.Total.Attacks != 2 {
+			t.Errorf("stage 1 Ramp, Steady Attacks = %d, %d; want 2, 2", s1.Ramp.Total.Attacks, s1.Steady.Total.Attacks)
+		}
+	})
+}
+
+func TestAdjacentOpenModelStagesMoveSmoothlyFromTheRateReached(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Stage 0 holds 2/s until 1.9s (Attacks at 0, .5, 1, 1.5s). Stage 1
+		// ramps 2 → 4/s over 2s: 2t + t²/2 Attacks by t, so Attack n starts
+		// at √(4+2n) − 2 for n = 0..5 (6 within the Ramp), then 4 per
+		// second. It ends 2.9s after it started.
+		var start time.Time
+		a, times := startTimes("a", &start, 100*time.Millisecond)
+		plan := planOf(
+			ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 2}, Exit: ultron.ExitAfter(1900 * time.Millisecond)},
+			ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 4, Ramp: 2 * time.Second}, Exit: ultron.ExitAfter(2900 * time.Millisecond)},
+		)
+		start = time.Now()
+		runLocal(t, plan, mixOf(a))
+
+		want := []time.Duration{0, 500 * time.Millisecond, time.Second, 1500 * time.Millisecond}
+		s1 := 1900 * time.Millisecond
+		for n := range 6 {
+			want = append(want, s1+time.Duration((math.Sqrt(4+2*float64(n))-2)*float64(time.Second)))
+		}
+		for k := range 4 {
+			want = append(want, s1+2*time.Second+time.Duration(k)*250*time.Millisecond)
+		}
+		assertTimes(t, times(), want)
 	})
 }
