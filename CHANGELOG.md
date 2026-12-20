@@ -1,5 +1,54 @@
 # ChangeLog
 
+## v3.0.0 (unreleased)
+
+A new major version, not compatible with v2: see
+[Migrating from v2](docs/migrating-from-v2.md) and [the v3 spec](docs/spec/v3.md).
+Every module is released under the same version.
+
+### Breaking changes
+
+- Module paths end in `/v3`: `github.com/jacexh/ultron/v3`,
+  `attacker/fastattacker/v3`, `attacker/jsonrpc/v3`, `attacker/mqtt/v3`,
+  `handler/influxdbv1/v3`.
+- `Task` becomes `Mix`; Plans are made of `Stage{Load, Exit, Thresholds}` with
+  `ClosedModel` or `OpenModel` and `ExitAfter` / `ExitAfterAttacks`; timers,
+  attack strategies and `V1StageConfig` are gone.
+- The runners are replaced by `ultron.Run` (Local or Controller) and
+  `ultron.RunWorker`. The library no longer calls `os.Exit`, catches signals,
+  or reads `config.yml`, environment variables or flags.
+- `SubscribeReport` becomes the `Output` interface; `SubscribeResult` and the
+  per-Fire context storage are removed (`ultron.State` keeps state per
+  Virtual User).
+- Throughput counts every completed Attack, Failures included.
+- The Controller–Worker protocol is `ultron.v3`; v3 and v2 nodes do not
+  interoperate.
+- Logging goes through `log/slog` instead of a global zap logger.
+
+### Features
+
+- Open Model with Dropped Attacks, Start Lag and Response Time; Closed and
+  Open Model Stages mixed in one Plan, with linear Ramps.
+- Report split by Stage and Ramp/Steady segment, with a time series;
+  distributions as DDSketch with any quantile.
+- `ultron.Step`, `ultron.Sleep`, `ultron.State`, `ultron.ErrSkip`, custom
+  metrics (`Count`, `Observe`), Failure categories, Worker and Virtual User
+  indexes.
+- Thresholds, a verdict per Run and `ultron.ExitCode` for CI.
+- Workers joining and leaving during a Run, with rebalancing; one-shot
+  Workers and Controllers.
+- Built-in console, JSON file and Prometheus outputs; InfluxDB 1.x output
+  rewritten on the Output interface.
+- The HTTP Attacker can report DNS, connect, TLS handshake and
+  time-to-first-byte timings (`WithTimingMetrics`) and body bytes
+  (`WithTransferMetrics`) as custom metrics.
+
+### Fixes
+
+- `WithTimeout`, `WithDisableKeepAlives` and `WithProxy` of the HTTP Attacker,
+  and `WithTimeout` of fastattacker and jsonrpc, no longer change the client
+  every other Attacker shares.
+
 ## v2.5.1
 
 ### Features

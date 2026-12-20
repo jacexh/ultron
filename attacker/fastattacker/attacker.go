@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jacexh/ultron/v3"
 	"github.com/valyala/fasthttp"
-	"github.com/jacexh/ultron/v2"
 )
 
 type (
@@ -29,17 +29,25 @@ type (
 const defaultUserAgent = "github.com/jacexh/ultron"
 
 var (
-	defaultFastHTTPClient = &fasthttp.Client{
+	// defaultFastHTTPClient is the client FastHTTPAttackers share unless
+	// given their own (WithClient) or a timeout (WithTimeout).
+	defaultFastHTTPClient = newDefaultClient()
+
+	_ ultron.Attacker = (*FastHTTPAttacker)(nil)
+)
+
+func newDefaultClient() *fasthttp.Client {
+	return &fasthttp.Client{
 		Name:                defaultUserAgent,
 		MaxConnsPerHost:     1000,
 		MaxIdleConnDuration: 30 * time.Second,
 		ReadTimeout:         30 * time.Second,
 		WriteTimeout:        30 * time.Second,
 	}
+}
 
-	_ ultron.Attacker = (*FastHTTPAttacker)(nil)
-)
-
+// NewFastHTTPAttacker returns a FastHTTPAttacker named name; configure it
+// with Apply.
 func NewFastHTTPAttacker(name string) *FastHTTPAttacker {
 	return &FastHTTPAttacker{
 		name:       name,
@@ -56,9 +64,6 @@ func (fa *FastHTTPAttacker) Fire(ctx context.Context) error {
 	if fa.prepareFunc == nil {
 		panic("call Apply(WithPrepareFunc()) first")
 	}
-
-	ctx = ultron.AllocateStorageInContext(ctx)
-	defer ultron.ClearStorageInContext(ctx)
 
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
@@ -120,8 +125,14 @@ func WithPrepareFunc(prepare FastHTTPPrepareFunc) FastHTTPAttackerOption {
 	}
 }
 
+// WithTimeout sets the read and write timeouts of the client. On the
+// default client, which every FastHTTPAttacker shares, it gives the
+// FastHTTPAttacker a client of its own first.
 func WithTimeout(t time.Duration) FastHTTPAttackerOption {
 	return func(fh *FastHTTPAttacker) {
+		if fh.client == defaultFastHTTPClient {
+			fh.client = newDefaultClient()
+		}
 		fh.client.ReadTimeout = t
 		fh.client.WriteTimeout = t
 	}

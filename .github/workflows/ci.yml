@@ -20,6 +20,8 @@ jobs:
         run: make build
       - name: Vet
         run: make vet
+      - name: Module versions
+        run: make versions
       - name: Test
         run: make test
       - name: Code Coverage Report
