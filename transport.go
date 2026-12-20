@@ -42,6 +42,14 @@ type attackerWeight struct {
 type welcome struct {
 	index          int // the Worker's index, unique within the Controller
 	reportInterval time.Duration
+	// lateTolerance is how late an Open Model Attack may start before it
+	// is Dropped instead.
+	lateTolerance time.Duration
+	// abortTimeout is how long an abort waits for Fire to return.
+	abortTimeout time.Duration
+	// finalizeTimeout is how long the Attacks of a segment that no new
+	// Attack can start in may take before they are cancelled.
+	finalizeTimeout time.Duration
 }
 
 // stageShare tells a Worker its share of a Stage's load. Starting a Stage,
@@ -50,11 +58,17 @@ type welcome struct {
 // Receiving it closes the segments of the Stage the Worker ran before.
 type stageShare struct {
 	stage int
+	open  bool // the Open Model; the Closed Model otherwise
 	// from and to are the Worker's Concurrency at the start and at the end
-	// of the Ramp.
-	from, to  int
-	ramp      time.Duration
-	thinkTime time.Duration
+	// of the Ramp under the Closed Model.
+	from, to int
+	// fromRate and toRate are the Worker's Arrival Rate at the start and at
+	// the end of the Ramp under the Open Model, and maxVUs caps its busy
+	// Virtual Users.
+	fromRate, toRate float64
+	maxVUs           int
+	ramp             time.Duration
+	thinkTime        time.Duration
 	// elapsed is how long ago the Stage started. A duration rather than a
 	// point in time, so the Worker does not depend on clocks agreeing.
 	elapsed time.Duration
@@ -69,9 +83,12 @@ func (s *stageShare) segments() []segmentKey {
 	return append(keys, segmentKey{stage: s.stage, phase: PhaseSteady})
 }
 
-// stopOrder tells a Worker to let its Virtual Users finish their current
-// Attack and stop. It closes the segments of the Stage the Worker ran.
-type stopOrder struct{}
+// stopOrder tells a Worker to stop. Without abort its Virtual Users finish
+// their current Attack first; with abort the Attacks in progress are
+// cancelled. It closes the segments of the Stage the Worker ran.
+type stopOrder struct {
+	abort bool
+}
 
 // statsReport carries what a Worker recorded during one report period. The
 // Controller adds it up into cumulative statistics.
@@ -83,6 +100,27 @@ type statsReport struct {
 	// Worker lists every segment of a Stage once the Stage is over for it,
 	// including segments it never started an Attack in.
 	finished []segmentKey
+	// open counts, per segment, the Open Model Attacks planned and those
+	// Dropped.
+	open map[segmentKey]*openCounts
+	// startLag aggregates the Start Lag of the Open Model Attacks that
+	// started during the period.
+	startLag lagStats
+	// warnings are problems the Worker ran into.
+	warnings []string
+}
+
+// openCounts counts the planned Attacks of an Open Model segment.
+type openCounts struct {
+	planned       uint64 // started or Dropped
+	noVirtualUser uint64 // Dropped: no Virtual User was free
+	late          uint64 // Dropped: the Worker was too late
+}
+
+func (c *openCounts) merge(o *openCounts) {
+	c.planned += o.planned
+	c.noVirtualUser += o.noVirtualUser
+	c.late += o.late
 }
 
 // conn is one end of a Worker↔Controller message stream.

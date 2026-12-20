@@ -100,6 +100,11 @@ func newMixCursor(seq []*mixEntry, start int) *mixCursor {
 	return &mixCursor{seq: seq, pos: start % len(seq)}
 }
 
+// peek returns the Attacker next would return, without moving on.
+func (c *mixCursor) peek() *mixEntry {
+	return c.seq[c.pos]
+}
+
 func (c *mixCursor) next() *mixEntry {
 	e := c.seq[c.pos]
 	c.pos++

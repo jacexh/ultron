@@ -25,6 +25,12 @@ type attackStats struct {
 	attacks  uint64 // completed Attacks, successful or not
 	failures uint64
 	service  *Distribution // Service Time of the successful Attacks
+	// response is the Response Time of the successful Attacks; nil unless
+	// an Attack of the Open Model was recorded.
+	response *Distribution
+	// cancelled counts the Attacks cancelled before they completed; they
+	// count nowhere else.
+	cancelled uint64
 }
 
 func newAttackStats() *attackStats {
@@ -40,10 +46,45 @@ func (s *attackStats) record(d time.Duration, failed bool) {
 	s.service.add(d)
 }
 
+// recordOpen records an Attack of the Open Model, which also has a Response
+// Time.
+func (s *attackStats) recordOpen(service, response time.Duration, failed bool) {
+	s.record(service, failed)
+	if s.response == nil {
+		s.response = newDistribution()
+	}
+	if !failed {
+		s.response.add(response)
+	}
+}
+
 func (s *attackStats) merge(o *attackStats) {
 	s.attacks += o.attacks
 	s.failures += o.failures
+	s.cancelled += o.cancelled
 	s.service.merge(o.service)
+	if o.response != nil {
+		if s.response == nil {
+			s.response = newDistribution()
+		}
+		s.response.merge(o.response)
+	}
+}
+
+// withResponse returns a copy of s whose Response Time is r.
+func (s *attackStats) withResponse(r *Distribution) *attackStats {
+	c := *s
+	c.response = r
+	return &c
+}
+
+// primary is the distribution the figures of a time point come from: the
+// Response Time under the Open Model, the Service Time under the Closed one.
+func (s *attackStats) primary() *Distribution {
+	if s.response != nil {
+		return s.response
+	}
+	return s.service
 }
 
 // statsSet is a set of statistics keyed by statKey. It is not safe for
@@ -86,6 +127,34 @@ type statsShard struct {
 	mu       sync.Mutex
 	set      statsSet
 	inflight map[segmentKey]int
+	lag      lagStats
+}
+
+// lagStats aggregates the Start Lag of the Open Model Attacks of a report
+// period.
+type lagStats struct {
+	count uint64
+	sum   time.Duration
+	max   time.Duration
+}
+
+func (l *lagStats) add(d time.Duration) {
+	l.count++
+	l.sum += d
+	l.max = max(l.max, d)
+}
+
+func (l *lagStats) merge(o lagStats) {
+	l.count += o.count
+	l.sum += o.sum
+	l.max = max(l.max, o.max)
+}
+
+func (l lagStats) mean() time.Duration {
+	if l.count == 0 {
+		return 0
+	}
+	return l.sum / time.Duration(l.count)
 }
 
 func newShardedStats() *shardedStats {
@@ -116,18 +185,37 @@ func (sh *statsShard) begin(current *atomic.Pointer[segment]) *segment {
 	return seg
 }
 
+// beginIn marks the start of an Attack in seg.
+func (sh *statsShard) beginIn(seg segmentKey) {
+	sh.mu.Lock()
+	sh.inflight[seg]++
+	sh.mu.Unlock()
+}
+
+// finishOpen records the Result of an Open Model Attack that beginIn
+// started, and its Start Lag.
+func (sh *statsShard) finishOpen(k statKey, service, response, lag time.Duration, failed bool) {
+	sh.mu.Lock()
+	sh.set.get(k).recordOpen(service, response, failed)
+	sh.lag.add(lag)
+	sh.inflightDone(k.segment)
+	sh.mu.Unlock()
+}
+
+// cancel ends an Attack that was started under k and is being cancelled: it
+// counts as cancelled and nowhere else, and is no longer in progress.
+func (sh *statsShard) cancel(k statKey) {
+	sh.mu.Lock()
+	sh.set.get(k).cancelled++
+	sh.inflightDone(k.segment)
+	sh.mu.Unlock()
+}
+
 // finish records the Result of an Attack that begin started.
 func (sh *statsShard) finish(k statKey, d time.Duration, failed bool) {
 	sh.mu.Lock()
 	sh.set.get(k).record(d, failed)
 	sh.inflightDone(k.segment)
-	sh.mu.Unlock()
-}
-
-// abandon ends an Attack that begin started without recording it.
-func (sh *statsShard) abandon(seg segmentKey) {
-	sh.mu.Lock()
-	sh.inflightDone(seg)
 	sh.mu.Unlock()
 }
 
@@ -153,14 +241,16 @@ func (s *shardedStats) idle(seg segmentKey) bool {
 
 // drain takes everything recorded since the previous drain, leaving the
 // shards empty.
-func (s *shardedStats) drain() statsSet {
+func (s *shardedStats) drain() (statsSet, lagStats) {
 	out := statsSet{}
+	var lag lagStats
 	for _, sh := range s.shards {
 		sh.mu.Lock()
-		set := sh.set
-		sh.set = statsSet{}
+		set, l := sh.set, sh.lag
+		sh.set, sh.lag = statsSet{}, lagStats{}
 		sh.mu.Unlock()
 		out.merge(set)
+		lag.merge(l)
 	}
-	return out
+	return out, lag
 }

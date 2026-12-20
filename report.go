@@ -112,6 +112,37 @@ type SegmentReport struct {
 	Total TotalReport
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerReport
+	// Dropped counts the Attacks planned but not started; nil under the
+	// Closed Model.
+	Dropped *Dropped
+}
+
+// Dropped counts the Open Model Attacks of a segment that were planned but
+// not started, by reason. They are not Failures and count neither towards
+// Throughput nor towards Failure Ratio. Dropping happens before an Attacker
+// is picked from the Mix, so there is no split by Attacker.
+type Dropped struct {
+	// Planned is how many Attacks were planned in the segment: started
+	// or Dropped.
+	Planned uint64
+	// Total is NoVirtualUser + Late.
+	Total uint64
+	// Ratio is Total / Planned, or 0 when nothing was planned.
+	Ratio float64
+	// NoVirtualUser counts the Attacks Dropped because no Virtual User was
+	// free and the maximum were busy: the system under test is slow.
+	NoVirtualUser uint64
+	// Late counts the Attacks Dropped because the Worker reached their
+	// planned moment too late: the load generator is slow.
+	Late uint64
+}
+
+func droppedOf(c openCounts) *Dropped {
+	d := &Dropped{Planned: c.planned, NoVirtualUser: c.noVirtualUser, Late: c.late, Total: c.noVirtualUser + c.late}
+	if d.Planned > 0 {
+		d.Ratio = float64(d.Total) / float64(d.Planned)
+	}
+	return d
 }
 
 // TotalReport is the row that adds up all Attackers.
@@ -125,6 +156,10 @@ type TotalReport struct {
 	// Throughput is completed Attacks per second over the time span of the
 	// row's scope, successful or not.
 	Throughput float64
+	// Cancelled is the number of Attacks cancelled before they completed,
+	// because the Run was aborted or their segment's finalization wait ran
+	// out. They count nowhere else.
+	Cancelled uint64
 }
 
 // AttackerReport is the row of one Attacker.
@@ -142,6 +177,16 @@ type AttackerReport struct {
 	// ServiceTime is the distribution of the Service Time of the
 	// successful Attacks.
 	ServiceTime *Distribution
+	// ResponseTime is the distribution of the Response Time of the
+	// successful Attacks, measured from their planned moment; the main
+	// figure under the Open Model. It is nil under the Closed Model, where
+	// it equals ServiceTime; in a row adding up Stages of both models, the
+	// Closed Model Attacks contribute their Service Time.
+	ResponseTime *Distribution
+	// Cancelled is the number of Attacks cancelled before they completed,
+	// because the Run was aborted or their segment's finalization wait ran
+	// out. They count nowhere else.
+	Cancelled uint64
 }
 
 // TimePoint holds the figures of one report period: the Results that
@@ -154,6 +199,16 @@ type TimePoint struct {
 	Interval time.Duration
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerPoint
+	// StartLag is the Start Lag of the Open Model Attacks that started
+	// during the period; zero when none did.
+	StartLag StartLag
+}
+
+// StartLag summarizes how much later than planned Open Model Attacks
+// started.
+type StartLag struct {
+	Max  time.Duration
+	Mean time.Duration
 }
 
 // AttackerPoint is the row of one Attacker in a TimePoint.
@@ -163,10 +218,11 @@ type AttackerPoint struct {
 	Failures uint64
 	// Throughput is Attacks per second over the period.
 	Throughput float64
-	// Quantiles of the Service Time of the successful Attacks, one per
-	// configured quantile (see WithQuantiles).
+	// Quantiles of the duration of the successful Attacks, one per
+	// configured quantile (see WithQuantiles): the Response Time under the
+	// Open Model, the Service Time under the Closed one.
 	Quantiles []QuantileValue
-	// Max is the longest Service Time of the successful Attacks.
+	// Max is the longest of those durations.
 	Max time.Duration
 }
 
@@ -194,7 +250,11 @@ func rowOf(name string, st *attackStats, seconds float64) AttackerReport {
 		Name:        name,
 		Attacks:     st.attacks,
 		Failures:    st.failures,
+		Cancelled:   st.cancelled,
 		ServiceTime: st.service.clone(),
+	}
+	if st.response != nil {
+		row.ResponseTime = st.response.clone()
 	}
 	if st.attacks > 0 {
 		row.FailureRatio = float64(st.failures) / float64(st.attacks)
@@ -211,6 +271,7 @@ func totalOf(rows []AttackerReport, seconds float64) TotalReport {
 	for _, r := range rows {
 		t.Attacks += r.Attacks
 		t.Failures += r.Failures
+		t.Cancelled += r.Cancelled
 	}
 	if t.Attacks > 0 {
 		t.FailureRatio = float64(t.Failures) / float64(t.Attacks)
