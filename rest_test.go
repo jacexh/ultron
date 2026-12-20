@@ -11,9 +11,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -206,6 +209,274 @@ func TestResidentControllerWithoutDefaultPlanOffersNone(t *testing.T) {
 	}
 }
 
-// keep imports used while the file grows.
-var _ = bufio.NewReader
-var _ sync.Mutex
+// sseEvent is one event of the stream.
+type sseEvent struct {
+	name string
+	data []byte
+}
+
+// subscribe opens the event stream of srv. The stream closes when the test
+// ends.
+func subscribe(t *testing.T, srv *httptest.Server) *eventStream {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/events: %v", err)
+	}
+	checkResponse(t, http.MethodGet, "/api/v1/events", resp, nil)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("GET /api/v1/events: status %d, Content-Type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	s := &eventStream{ch: make(chan sseEvent, 4096)}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer close(s.ch)
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 1<<20), 64<<20)
+		var e sseEvent
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if e.name != "" {
+					s.ch <- e
+				}
+				e = sseEvent{}
+			case strings.HasPrefix(line, "event: "):
+				e.name = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				e.data = append(e.data, strings.TrimPrefix(line, "data: ")...)
+			}
+		}
+	})
+	t.Cleanup(func() {
+		cancel()
+		resp.Body.Close()
+		wg.Wait()
+	})
+	return s
+}
+
+type eventStream struct {
+	ch chan sseEvent
+}
+
+// until collects events until one satisfies stop, which it includes, for at
+// most five seconds. Every event is checked against the OpenAPI document.
+func (s *eventStream) until(t *testing.T, what string, stop func(e sseEvent) bool) []sseEvent {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	var got []sseEvent
+	for {
+		select {
+		case e, ok := <-s.ch:
+			if !ok {
+				t.Fatalf("the stream ended while waiting for %s; got %s", what, names(got))
+			}
+			checkEvent(t, e.name, e.data)
+			got = append(got, e)
+			if stop(e) {
+				return got
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for %s; got %s", what, names(got))
+		}
+	}
+}
+
+func names(es []sseEvent) string {
+	var out []string
+	for _, e := range es {
+		out = append(out, e.name)
+	}
+	return strings.Join(out, " ")
+}
+
+// decode decodes the data of e into a new T.
+func decode[T any](t *testing.T, e sseEvent) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal(e.data, &v); err != nil {
+		t.Fatalf("event %s: %v: %s", e.name, err, e.data)
+	}
+	return v
+}
+
+// isState matches a state event in the given state.
+func isState(state string) func(sseEvent) bool {
+	return func(e sseEvent) bool {
+		if e.name != "state" {
+			return false
+		}
+		var st struct{ State string }
+		_ = json.Unmarshal(e.data, &st)
+		return st.State == state
+	}
+}
+
+// localWorkerOnline waits on the stream until the in-process Worker is
+// online.
+func localWorkerOnline(t *testing.T, s *eventStream) {
+	t.Helper()
+	s.until(t, "the local Worker", func(e sseEvent) bool {
+		if e.name != "workers" {
+			return false
+		}
+		var ws workersDoc
+		_ = json.Unmarshal(e.data, &ws)
+		return len(ws.Online) == 1
+	})
+}
+
+// twoStagePlan is a short Plan: a Closed Model Stage with a Ramp, then an
+// Open Model Stage, with a Threshold on the Plan and one on the second
+// Stage.
+func twoStagePlan() map[string]any {
+	return map[string]any{
+		"Name":       "two stages",
+		"Thresholds": []any{map[string]any{"Kind": "failure_ratio", "Value": 0.5}},
+		"Stages": []any{
+			map[string]any{
+				"Load": map[string]any{"Model": "closed", "Concurrency": 3, "Ramp": 60 * time.Millisecond},
+				"Exit": map[string]any{"Duration": 200 * time.Millisecond},
+			},
+			map[string]any{
+				"Load":       map[string]any{"Model": "open", "ArrivalRate": 100},
+				"Exit":       map[string]any{"Duration": 200 * time.Millisecond},
+				"Thresholds": []any{map[string]any{"Attacker": "login", "Kind": "quantile", "Quantile": 0.99, "Duration": time.Second}},
+			},
+		},
+	}
+}
+
+func TestSubmittedPlanRunsToItsEndWhileTheStreamFollowsIt(t *testing.T) {
+	srv := residentServer(t, nil, ultron.WithMix(restMix()))
+	stream := subscribe(t, srv)
+	first := stream.until(t, "the first state", func(e sseEvent) bool { return e.name == "state" })
+	if st := decode[runState](t, first[len(first)-1]); st.State != "idle" || st.Report != nil {
+		t.Fatalf("first state = %+v, want idle", st)
+	}
+	localWorkerOnline(t, stream)
+
+	status, body := call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": twoStagePlan()})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/run: status %d: %s", status, body)
+	}
+	var started runState
+	if err := json.Unmarshal(body, &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.State != "running" || started.Plan == nil || started.Plan.Name != "two stages" || len(started.Plan.Stages) != 2 || started.Report == nil {
+		t.Fatalf("started = %+v", started)
+	}
+
+	// One Run at a time.
+	status, body = call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": twoStagePlan()})
+	if status != http.StatusConflict || !strings.Contains(string(body), "in progress") {
+		t.Errorf("POST /api/v1/run during a Run: status %d: %s; want 409, in progress", status, body)
+	}
+
+	events := stream.until(t, "the end of the Run", isState("finished"))
+	var (
+		states   []runState
+		points   []ultron.TimePoint
+		segments []struct {
+			Segment    ultron.SegmentReport
+			Thresholds []ultron.ThresholdResult
+		}
+	)
+	for _, e := range events {
+		switch e.name {
+		case "state":
+			states = append(states, decode[runState](t, e))
+		case "timepoint":
+			if len(states) == 0 {
+				t.Errorf("a time point came before the Run's state")
+			}
+			points = append(points, decode[ultron.TimePoint](t, e))
+		case "segment":
+			segments = append(segments, decode[struct {
+				Segment    ultron.SegmentReport
+				Thresholds []ultron.ThresholdResult
+			}](t, e))
+		}
+	}
+	// A state when each Stage starts, then the end.
+	var got []string
+	for _, st := range states {
+		stage := -1
+		for i, s := range st.Report.Stages {
+			if !s.StartTime.IsZero() {
+				stage = i
+			}
+		}
+		got = append(got, st.State+" "+strconv.Itoa(stage))
+	}
+	if want := []string{"running 0", "running 1", "finished 1"}; !slices.Equal(got, want) {
+		t.Errorf("states = %v, want %v", got, want)
+	}
+	if len(points) < 5 || points[0].Stage != 0 || points[len(points)-1].Stage != 1 {
+		t.Errorf("got %d time points from stage %d to %d; want at least 5 from 0 to 1", len(points), points[0].Stage, points[len(points)-1].Stage)
+	}
+	var segs []string
+	for _, s := range segments {
+		segs = append(segs, fmt.Sprintf("%d %s", s.Segment.Stage, s.Segment.Phase))
+		if !s.Segment.Final {
+			t.Errorf("segment %d %s pushed before it is final", s.Segment.Stage, s.Segment.Phase)
+		}
+		if s.Segment.Phase == ultron.PhaseSteady {
+			for _, v := range s.Thresholds {
+				if v.Verdict != ultron.VerdictPassed {
+					t.Errorf("stage %d: %s is %s, want passed", s.Segment.Stage, v.Threshold, v.Verdict)
+				}
+			}
+			if want := s.Segment.Stage + 1; len(s.Thresholds) != want {
+				t.Errorf("stage %d: %d verdicts, want %d", s.Segment.Stage, len(s.Thresholds), want)
+			}
+		}
+	}
+	if want := []string{"0 ramp", "0 steady", "1 steady"}; !slices.Equal(segs, want) {
+		t.Errorf("finalized segments = %v, want %v", segs, want)
+	}
+	final := states[len(states)-1].Report
+	if final.EndReason != ultron.EndCompleted || final.Verdict != ultron.VerdictPassed || final.Total.Attacks == 0 {
+		t.Errorf("final Report: %s, %s, %d Attacks; want completed, passed, some Attacks", final.EndReason, final.Verdict, final.Total.Attacks)
+	}
+
+	var st runState
+	get(t, srv, "/api/v1/run", &st)
+	if st.State != "finished" || st.Report.Total.Attacks != final.Total.Attacks || !st.Report.EndTime.Equal(final.EndTime) {
+		t.Errorf("GET /api/v1/run after the end = %s, %d Attacks; want finished, %d", st.State, st.Report.Total.Attacks, final.Total.Attacks)
+	}
+
+	// The Report, as the JSON file output writes it.
+	resp, err := srv.Client().Get(srv.URL + "/api/v1/report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	checkResponse(t, http.MethodGet, "/api/v1/report", resp, b)
+	if cd := resp.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Errorf("Content-Disposition = %q, want an attachment", cd)
+	}
+	rep, err := ultron.DecodeReport(bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("DecodeReport: %v", err)
+	}
+	if rep.Plan != "two stages" || rep.Verdict != ultron.VerdictPassed || rep.Total.Attacks != final.Total.Attacks {
+		t.Errorf("downloaded Report: %q, %s, %d Attacks", rep.Plan, rep.Verdict, rep.Total.Attacks)
+	}
+
+	// Once the Run is over, another can start.
+	status, body = call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": twoStagePlan()})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/run after the end: status %d: %s", status, body)
+	}
+	stream.until(t, "the end of the second Run", isState("finished"))
+}
