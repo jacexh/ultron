@@ -480,3 +480,127 @@ func TestSubmittedPlanRunsToItsEndWhileTheStreamFollowsIt(t *testing.T) {
 	}
 	stream.until(t, "the end of the second Run", isState("finished"))
 }
+
+func TestInvalidSubmissionsAreRefusedWithTheirReason(t *testing.T) {
+	srv := residentServer(t, nil, ultron.WithMix(restMix()))
+	stage := func(load map[string]any, exit time.Duration) map[string]any {
+		return map[string]any{"Load": load, "Exit": map[string]any{"Duration": exit}}
+	}
+	closed := map[string]any{"Model": "closed", "Concurrency": 1}
+	plan := func(mod func(p map[string]any)) map[string]any {
+		p := map[string]any{"Name": "p", "Stages": []any{stage(closed, time.Second)}}
+		mod(p)
+		return map[string]any{"plan": p}
+	}
+	for _, tc := range []struct {
+		name string
+		body any
+		want []string // in the error
+	}{
+		{"not JSON", "{", []string{"unexpected EOF"}},
+		{"no plan", map[string]any{}, []string{"no plan"}},
+		{"unknown field of the request", map[string]any{"plan": map[string]any{}, "workers": 2}, []string{`unknown field "workers"`}},
+		{"unknown field of the Plan", plan(func(p map[string]any) { p["Stagez"] = 1 }), []string{`unknown field "Stagez"`}},
+		{"no Stage", plan(func(p map[string]any) { p["Stages"] = []any{} }), []string{"no Stage"}},
+		{"unknown Load Model", plan(func(p map[string]any) { p["Stages"] = []any{stage(map[string]any{"Model": "spiky"}, time.Second)} }),
+			[]string{"stage 0", `unknown Load Model "spiky"`}},
+		{"field of the other Load Model", plan(func(p map[string]any) {
+			p["Stages"] = []any{stage(map[string]any{"Model": "closed", "ArrivalRate": 5}, time.Second)}
+		}), []string{"stage 0", `unknown field "ArrivalRate"`}},
+		{"Ramp as long as the Stage", plan(func(p map[string]any) {
+			p["Stages"] = []any{stage(closed, time.Second), stage(map[string]any{"Model": "closed", "Concurrency": 2, "Ramp": time.Second}, time.Second)}
+		}), []string{"stage 1", "no Steady segment"}},
+		{"custom Threshold", plan(func(p map[string]any) { p["Thresholds"] = []any{map[string]any{"Kind": "custom", "Name": "mine"}} }),
+			[]string{`"mine"`, "only be built in Go code"}},
+		{"unknown Threshold kind", plan(func(p map[string]any) { p["Thresholds"] = []any{map[string]any{"Kind": "p99"}} }),
+			[]string{`unknown Threshold kind "p99"`}},
+		{"Threshold out of range", plan(func(p map[string]any) {
+			p["Stages"] = []any{map[string]any{"Load": closed, "Exit": map[string]any{"Duration": time.Second},
+				"Thresholds": []any{map[string]any{"Kind": "failure_ratio", "Value": 2}}}}
+		}), []string{"stage 0", "ratio in [0, 1]"}},
+		{"Threshold on an Attacker outside the Mix", plan(func(p map[string]any) {
+			p["Thresholds"] = []any{map[string]any{"Attacker": "checkout", "Kind": "throughput", "Value": 1}}
+		}), []string{`no Attacker named "checkout"`}},
+		{"negative expected Workers", map[string]any{"plan": plan(func(map[string]any) {})["plan"], "expectedWorkers": -1}, []string{"expectedWorkers"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := call(t, srv, http.MethodPost, "/api/v1/run", tc.body)
+			var e errorDoc
+			_ = json.Unmarshal(body, &e)
+			if status != http.StatusBadRequest {
+				t.Errorf("status %d: %s; want 400", status, body)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(e.Error, w) {
+					t.Errorf("error %q does not say %q", e.Error, w)
+				}
+			}
+		})
+	}
+	var st runState
+	get(t, srv, "/api/v1/run", &st)
+	if st.State != "idle" {
+		t.Errorf("state after refused submissions = %s, want idle", st.State)
+	}
+}
+
+func TestDefaultPlanSubmittedAsServedIsThePlanThatRuns(t *testing.T) {
+	plan := ultron.NewPlan("round trip")
+	plan.SetAttackTimeout(time.Second)
+	plan.AddStages(
+		ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2, Ramp: 20 * time.Millisecond, ThinkTime: time.Millisecond}, Exit: ultron.ExitAfter(100 * time.Millisecond).Or(ultron.ExitAfterAttacks(1000)),
+			Thresholds: []ultron.Threshold{ultron.ForAll().Throughput().AtLeast(1)}},
+		ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 50, Ramp: 20 * time.Millisecond, MaxVirtualUsers: 7}, Exit: ultron.ExitAfter(100 * time.Millisecond)},
+	)
+	plan.Threshold(ultron.ForAll().DroppedRatio().AtMost(0.5).AbortOnFail(), ultron.NoWarnings())
+	srv := residentServer(t, plan, ultron.WithMix(restMix()))
+
+	// The default Plan, submitted as served, is the Plan that runs.
+	_, defaults := call(t, srv, http.MethodGet, "/api/v1/defaults", nil)
+	var d struct{ Plan json.RawMessage }
+	if err := json.Unmarshal(defaults, &d); err != nil {
+		t.Fatal(err)
+	}
+	status, body := call(t, srv, http.MethodPost, "/api/v1/run", `{"plan":`+string(d.Plan)+`}`)
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/run: status %d: %s", status, body)
+	}
+	var st struct{ Plan json.RawMessage }
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(st.Plan, d.Plan) {
+		t.Errorf("Plan of the Run = %s\nwant the default Plan %s", st.Plan, d.Plan)
+	}
+}
+
+func TestStoppingAbortsTheRunInProgress(t *testing.T) {
+	srv := residentServer(t, nil, ultron.WithMix(restMix()))
+	stream := subscribe(t, srv)
+	localWorkerOnline(t, stream)
+
+	status, body := call(t, srv, http.MethodPost, "/api/v1/run/stop", nil)
+	if status != http.StatusConflict {
+		t.Errorf("stopping without a Run: status %d: %s; want 409", status, body)
+	}
+
+	// The last Stage runs until stopped.
+	endless := map[string]any{"Name": "endless", "Stages": []any{map[string]any{"Load": map[string]any{"Model": "closed", "Concurrency": 2}}}}
+	if status, body := call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": endless}); status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/run: status %d: %s", status, body)
+	}
+	stream.until(t, "a time point", func(e sseEvent) bool { return e.name == "timepoint" })
+
+	status, body = call(t, srv, http.MethodPost, "/api/v1/run/stop", nil)
+	if status != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/run/stop: status %d: %s", status, body)
+	}
+	events := stream.until(t, "the end of the Run", isState("finished"))
+	final := decode[runState](t, events[len(events)-1]).Report
+	if final.EndReason != ultron.EndAborted || final.Verdict != ultron.VerdictFailed || final.EndTime.IsZero() {
+		t.Errorf("stopped Run: %s, %s, ended %v; want aborted, failed", final.EndReason, final.Verdict, final.EndTime)
+	}
+	if status, body := call(t, srv, http.MethodPost, "/api/v1/run/stop", nil); status != http.StatusConflict {
+		t.Errorf("stopping a finished Run: status %d: %s; want 409", status, body)
+	}
+}
