@@ -668,6 +668,15 @@ func TestTimePointsFollowTheTargetLevelAndTheWorkersOnline(t *testing.T) {
 		startWorker(t, cluster, mix, "w1")
 		time.Sleep(4500 * time.Millisecond)
 		stop0()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		samples := scrape(t, prom)
+		if got := one(t, samples, "ultron_workers_online", nil); got != 1 {
+			t.Errorf("ultron_workers_online = %v, want 1", got)
+		}
+		if got := one(t, samples, "ultron_target_concurrency", map[string]string{"stage": "0"}); got != 4 {
+			t.Errorf("ultron_target_concurrency = %v, want 4", got)
+		}
 
 		report, err := result()
 		if err != nil {
@@ -685,13 +694,6 @@ func TestTimePointsFollowTheTargetLevelAndTheWorkersOnline(t *testing.T) {
 		}
 		if want := []int{2, 2, 2, 2, 1, 1, 1}; !slices.Equal(workers, want) {
 			t.Errorf("Workers online = %v, want %v", workers, want)
-		}
-		samples := scrape(t, prom)
-		if got := one(t, samples, "ultron_workers_online", nil); got != 1 {
-			t.Errorf("ultron_workers_online = %v, want 1", got)
-		}
-		if got := one(t, samples, "ultron_target_concurrency", map[string]string{"stage": "0"}); got != 4 {
-			t.Errorf("ultron_target_concurrency = %v, want 4", got)
 		}
 
 		// The Workers and their events survive the JSON encoding.

@@ -299,8 +299,50 @@ func TestPrometheusOutputExposesCountersQuantilesAndCurrentLevels(t *testing.T) 
 	synctest.Test(t, func(t *testing.T) {
 		prom := ultron.NewPrometheusOutput()
 		labels := map[string]string{"env": `stag"ing`, "team-name": "pay", "stage": "canary"}
-		report := runLocal(t, shopPlan(), shopMix(), ultron.WithOutput(prom), ultron.WithLabels(labels))
+		var query func() *ultron.Report
+		result := runAsync(t, shopPlan(), ultron.WithMix(shopMix()), ultron.WithOutput(prom), ultron.WithLabels(labels),
+			ultron.WithSnapshot(func(q func() *ultron.Report) { query = q }))
+
+		// Gauges show the last time point, in Stage 1, one per quantile.
+		time.Sleep(4500 * time.Millisecond)
+		synctest.Wait()
 		samples := scrape(t, prom)
+		series := query().TimeSeries
+		last := series[len(series)-1]
+		cur := map[string]string{"attacker": "login", "stage": "1"}
+		for _, q := range last.Attackers[1].Quantiles {
+			cur := map[string]string{"attacker": "login", "stage": "1", "quantile": strconv.FormatFloat(q.Quantile, 'g', -1, 64)}
+			if got := one(t, samples, "ultron_attack_duration_seconds", cur); got != q.Value.Seconds() || got == 0 {
+				t.Errorf("login %v = %v, want %v", cur["quantile"], got, q.Value.Seconds())
+			}
+		}
+		if n := len(find(samples, "ultron_attack_duration_seconds", map[string]string{"attacker": "login"})); n != 5 {
+			t.Errorf("%d login quantile series, want the 5 default quantiles of Stage 1 only", n)
+		}
+		assertNear(t, "browse p50", one(t, samples, "ultron_step_duration_seconds", map[string]string{"attacker": "checkout", "step": "browse", "stage": "1", "quantile": "0.5"}), 0.1, 0.01)
+		if got := one(t, samples, "ultron_throughput", cur); got != last.Attackers[1].Throughput {
+			t.Errorf("throughput = %v, want %v", got, last.Attackers[1].Throughput)
+		}
+		if got := one(t, samples, "ultron_target_concurrency", map[string]string{"stage": "1"}); got != 1 {
+			t.Errorf("target concurrency = %v, want 1", got)
+		}
+		if got := one(t, samples, "ultron_workers_online", nil); got != 1 {
+			t.Errorf("workers online = %v, want 1", got)
+		}
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		synctest.Wait()
+		samples = scrape(t, prom)
+		// Once the Run is over, the gauges no longer show its last values.
+		for _, name := range []string{"ultron_attack_duration_seconds", "ultron_step_duration_seconds", "ultron_throughput",
+			"ultron_target_concurrency", "ultron_start_lag_max_seconds", "ultron_workers_online"} {
+			if got := find(samples, name, nil); len(got) != 0 {
+				t.Errorf("%s after the Run = %v, want no series", name, got)
+			}
+		}
 
 		// Every series carries the Run's labels, made valid: a name taken
 		// by ultron's own labels gets a "run_" prefix.
@@ -346,28 +388,6 @@ func TestPrometheusOutputExposesCountersQuantilesAndCurrentLevels(t *testing.T) 
 			t.Errorf("dropped = %v, want 0 under the Closed Model", got)
 		}
 
-		// Gauges show the last time point, in Stage 1, one per quantile.
-		last := report.TimeSeries[len(report.TimeSeries)-1]
-		cur := map[string]string{"attacker": "login", "stage": "1"}
-		for _, q := range last.Attackers[1].Quantiles {
-			cur := map[string]string{"attacker": "login", "stage": "1", "quantile": strconv.FormatFloat(q.Quantile, 'g', -1, 64)}
-			if got := one(t, samples, "ultron_attack_duration_seconds", cur); got != q.Value.Seconds() || got == 0 {
-				t.Errorf("login %v = %v, want %v", cur["quantile"], got, q.Value.Seconds())
-			}
-		}
-		if n := len(find(samples, "ultron_attack_duration_seconds", map[string]string{"attacker": "login"})); n != 5 {
-			t.Errorf("%d login quantile series, want the 5 default quantiles of Stage 1 only", n)
-		}
-		assertNear(t, "browse p50", one(t, samples, "ultron_step_duration_seconds", map[string]string{"attacker": "checkout", "step": "browse", "stage": "1", "quantile": "0.5"}), 0.1, 0.01)
-		if got := one(t, samples, "ultron_throughput", cur); got != last.Attackers[1].Throughput {
-			t.Errorf("throughput = %v, want %v", got, last.Attackers[1].Throughput)
-		}
-		if got := one(t, samples, "ultron_target_concurrency", map[string]string{"stage": "1"}); got != 1 {
-			t.Errorf("target concurrency = %v, want 1", got)
-		}
-		if got := one(t, samples, "ultron_workers_online", nil); got != 1 {
-			t.Errorf("workers online = %v, want 1", got)
-		}
 	})
 }
 
@@ -472,6 +492,45 @@ func TestConsoleOutputPrintsTheStatusPeriodicallyAndASummaryByStage(t *testing.T
 	})
 }
 
+func TestPrometheusCountsDroppedAttacksAsTheyHappen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 1 Attack per second, at most 2 busy Virtual Users, each Attack
+		// 2.5s: some planned Attacks find none free and are Dropped, long
+		// before the segment is finalized.
+		prom := ultron.NewPrometheusOutput()
+		plan := planOf(ultron.Stage{Load: ultron.OpenModel{ArrivalRate: 1, MaxVirtualUsers: 2}, Exit: ultron.ExitAfter(15 * time.Second)})
+		var query func() *ultron.Report
+		result := runAsync(t, plan, ultron.WithMix(mixOf(newAttacker("slow", sleeping(2500*time.Millisecond)))), ultron.WithOutput(prom),
+			ultron.WithSnapshot(func(q func() *ultron.Report) { query = q }))
+		time.Sleep(10*time.Second + 500*time.Millisecond)
+		synctest.Wait()
+		var dropped uint64
+		for _, p := range query().TimeSeries {
+			dropped += p.Dropped
+		}
+		if dropped == 0 {
+			t.Fatal("no time point counts Dropped Attacks")
+		}
+		samples := scrape(t, prom)
+		if got := one(t, samples, "ultron_dropped_total", map[string]string{"stage": "0"}); got != float64(dropped) {
+			t.Errorf("dropped mid-Stage = %v, want %d", got, dropped)
+		}
+		// The target level is an Arrival Rate.
+		if got := one(t, samples, "ultron_target_arrival_rate", map[string]string{"stage": "0"}); got != 1 {
+			t.Errorf("target arrival rate = %v, want 1", got)
+		}
+		if len(find(samples, "ultron_target_concurrency", nil)) != 0 {
+			t.Error("target concurrency exposed under the Open Model")
+		}
+		if steady := query().Stages[0].Steady; steady.Dropped == nil || steady.Dropped.Total != dropped {
+			t.Errorf("Steady Dropped = %+v, want %d", steady.Dropped, dropped)
+		}
+		if _, err := result(); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	})
+}
+
 func TestBuiltInOutputsShowTheOpenModelDroppedAndResponseTime(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "report.json")
 	synctest.Test(t, func(t *testing.T) {
@@ -503,6 +562,13 @@ func TestBuiltInOutputsShowTheOpenModelDroppedAndResponseTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var droppedPoints uint64
+		for _, p := range got.TimeSeries {
+			droppedPoints += p.Dropped
+		}
+		if droppedPoints != seg.Dropped.Total {
+			t.Errorf("decoded time points count %d Dropped, want %d", droppedPoints, seg.Dropped.Total)
+		}
 		gotSeg := got.Stages[0].Steady
 		if got.Stages[0].Load != load || *gotSeg.Dropped != *seg.Dropped {
 			t.Errorf("decoded Load, Dropped = %+v, %+v; want %+v, %+v", got.Stages[0].Load, gotSeg.Dropped, load, seg.Dropped)
@@ -525,16 +591,10 @@ func TestBuiltInOutputsShowTheOpenModelDroppedAndResponseTime(t *testing.T) {
 			t.Errorf("the table does not say it shows the Response Time:\n%s", strings.Join(steady, "\n"))
 		}
 
-		// Prometheus: Dropped by Stage, and the target Arrival Rate.
+		// Prometheus: Dropped by Stage.
 		samples := scrape(t, prom)
 		if got := one(t, samples, "ultron_dropped_total", map[string]string{"stage": "0"}); got != float64(seg.Dropped.Total) {
 			t.Errorf("dropped = %v, want %d", got, seg.Dropped.Total)
-		}
-		if got := one(t, samples, "ultron_target_arrival_rate", map[string]string{"stage": "0"}); got != 1 {
-			t.Errorf("target arrival rate = %v, want 1", got)
-		}
-		if len(find(samples, "ultron_target_concurrency", nil)) != 0 {
-			t.Error("target concurrency exposed under the Open Model")
 		}
 	})
 }

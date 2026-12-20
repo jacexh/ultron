@@ -221,6 +221,8 @@ export interface TimePoint {
   Level: number
   Attackers: AttackerPoint[] | null
   StartLag: { Max: number; Mean: number }
+  /** Open Model Attacks reported Dropped during the period. */
+  Dropped: number
 }
 
 export type EndReason = '' | 'completed' | 'aborted' | 'too few workers' | 'threshold failed'

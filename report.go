@@ -340,6 +340,9 @@ type TimePoint struct {
 	// StartLag is the Start Lag of the Open Model Attacks that started
 	// during the period; zero when none did.
 	StartLag StartLag
+	// Dropped is the number of Open Model Attacks reported Dropped during
+	// the period, for any reason.
+	Dropped uint64
 }
 
 // StartLag summarizes how much later than planned Open Model Attacks

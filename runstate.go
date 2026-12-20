@@ -36,6 +36,9 @@ type runState struct {
 	lastCut   time.Time
 	period    statsSet // Results completed since lastCut, keyed by Attacker and Step
 	periodLag lagStats // Start Lag of the Attacks completed since lastCut
+	// periodDropped counts the Open Model Attacks reported Dropped since
+	// lastCut.
+	periodDropped uint64
 	// periodPrimary is, per Attacker, the distribution of the figures of
 	// the time point: Response Times of Open Model Attacks and Service
 	// Times of Closed Model ones.
@@ -241,6 +244,7 @@ func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
 		if seg, ok := r.stages[k.stage].segments[k.phase]; ok {
 			seg.seen = true
 			seg.open.merge(c)
+			r.periodDropped += c.noVirtualUser + c.late
 		}
 	}
 	r.periodLag.merge(rep.startLag)
@@ -453,7 +457,7 @@ func (r *runState) done() bool {
 // cutTimePoint closes the current report period.
 func (r *runState) cutTimePoint(now time.Time) {
 	interval := now.Sub(r.lastCut)
-	p := TimePoint{Time: now, Interval: interval, StartLag: StartLag{Max: r.periodLag.max, Mean: r.periodLag.mean()}}
+	p := TimePoint{Time: now, Interval: interval, StartLag: StartLag{Max: r.periodLag.max, Mean: r.periodLag.mean()}, Dropped: r.periodDropped}
 	p.Stage, p.Workers = min(max(r.current, 0), len(r.stages)-1), len(r.workers)
 	p.Level = r.level(p.Stage, now)
 	steps := stepsByAttacker(r.period)
@@ -494,6 +498,7 @@ func (r *runState) cutTimePoint(now time.Time) {
 	r.lastCut = now
 	r.period = statsSet{}
 	r.periodLag = lagStats{}
+	r.periodDropped = 0
 	r.periodPrimary = map[string]*Distribution{}
 	r.onPoint(p)
 }
@@ -540,7 +545,7 @@ func (r *runState) finish(now time.Time, reason EndReason) {
 	if r.endReason == "" {
 		r.endReason = reason
 	}
-	if now.After(r.lastCut) || len(r.period) > 0 {
+	if now.After(r.lastCut) || len(r.period) > 0 || r.periodDropped > 0 {
 		r.cutTimePoint(now)
 	}
 }

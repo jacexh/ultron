@@ -25,8 +25,7 @@ import (
 //     Attacks and Failures by attacker and stage.
 //   - ultron_step_executions_total, ultron_step_failures_total: the same
 //     for Steps, by attacker, step and stage.
-//   - ultron_dropped_total: a counter of Dropped Attacks by stage, counted
-//     when a segment is finalized.
+//   - ultron_dropped_total: a counter of Dropped Attacks by stage.
 //   - ultron_attack_duration_seconds, ultron_step_duration_seconds: gauges
 //     with the quantiles of the most recent time point, one series per
 //     quantile, of the successful Attacks or Steps; NaN when none succeeded
@@ -40,7 +39,8 @@ import (
 //   - ultron_workers_online: a gauge of the Workers online.
 //
 // The stage label is the index of the Stage that was running when the time
-// point was cut. The gauges have series for that Stage only. Every series
+// point was cut. The gauges have series for that Stage only, and none once
+// the Run ended. Every series
 // also carries the labels of the Run (see WithLabels); characters not valid
 // in a label name become "_", and a name that ultron's own labels use gets a
 // "run_" prefix. A new Run starts the metrics over.
@@ -113,21 +113,17 @@ func (o *PrometheusOutput) OnTimePoint(_ context.Context, p TimePoint) error {
 			add(o.steps, promKey{stage: p.Stage, attacker: a.Name, step: s.Name}, s.Count, s.Failures)
 		}
 	}
-	if _, ok := o.dropped[p.Stage]; !ok {
-		o.dropped[p.Stage] = 0
-	}
+	o.dropped[p.Stage] += p.Dropped
 	o.last = &p
 	return nil
 }
 
-// OnEvent adds the Dropped Attacks of every segment finalized.
-func (o *PrometheusOutput) OnEvent(_ context.Context, e Event) error {
-	if e.Kind != EventSegmentFinalized || e.Segment == nil || e.Segment.Dropped == nil {
-		return nil
-	}
+// OnRunEnd drops the gauges: they describe a Run in progress. The counters
+// stay until the next Run starts.
+func (o *PrometheusOutput) OnRunEnd(context.Context, *Report) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.dropped[e.Segment.Stage] += e.Segment.Dropped.Total
+	o.last = nil
 	return nil
 }
 

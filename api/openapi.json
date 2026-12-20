@@ -1613,6 +1613,10 @@
           },
           "StartLag": {
             "$ref": "#/components/schemas/StartLag"
+          },
+          "Dropped": {
+            "type": "integer",
+            "description": "Open Model Attacks reported Dropped during the period, for any reason."
           }
         },
         "required": [
@@ -1622,7 +1626,8 @@
           "Workers",
           "Level",
           "Attackers",
-          "StartLag"
+          "StartLag",
+          "Dropped"
         ]
       },
       "StartLag": {
