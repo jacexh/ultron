@@ -191,8 +191,8 @@ func writeStage(b *strings.Builder, i int, s StageReport) {
 		tw := tabwriter.NewWriter(b, 0, 0, 2, ' ', 0)
 		for _, t := range s.Thresholds {
 			fmt.Fprintf(tw, "    %s\t%s", verdictText(t.Verdict), t.Threshold)
-			if t.Observed != "" {
-				fmt.Fprintf(tw, "\tobserved %s", t.Observed)
+			if o := observedWords(t); o != "" {
+				fmt.Fprintf(tw, "\tobserved %s", o)
 			}
 			fmt.Fprintln(tw)
 		}

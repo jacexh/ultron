@@ -15,9 +15,9 @@ export function ms(ns: number): string {
   return count(v)
 }
 
-/** A Response Time with its unit: 850 ms, 1.29 s. */
+/** A Response Time with its unit: 850 ms, 1 s, 1.29 s. */
 export function responseTime(ns: number): string {
-  if (ns >= NS_PER_S) return `${(ns / NS_PER_S).toFixed(2)} s`
+  if (ns >= NS_PER_S) return `${Number((ns / NS_PER_S).toFixed(2))} s`
   return `${ms(ns)} ms`
 }
 

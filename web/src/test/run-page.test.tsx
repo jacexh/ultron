@@ -86,8 +86,8 @@ describe('Run page, running', () => {
     for (const name of ['Throughput', 'p99', 'Failure ratio']) expect(screen.getByRole('region', { name })).toBeInTheDocument()
     expect(verdict('search p99 at most 60 ms')).toMatch(/^Not judged yet/)
     await userEvent.click(screen.getByRole('tab', { name: 'Stage 1' }))
-    expect(verdict('search p99 at most 60 ms')).toBe('Not metsearch p99 at most 60 ms, was 149ms')
-    expect(verdict('Failure ratio at most 1%')).toBe('MetFailure ratio at most 1%, was 0.89%')
+    expect(verdict('search p99 at most 60 ms')).toBe('Not metsearch p99 at most 60 ms, was 149 ms')
+    expect(verdict('Failure ratio at most 1%')).toBe('MetFailure ratio at most 1%, was 0.886%')
   })
 
   it('follows what is pushed: time points, finalized segments, the end', async () => {
@@ -165,7 +165,7 @@ describe('Run page, finished', () => {
       ['home', '1,334'],
       ['search', '667'],
     ])
-    expect(verdict('Throughput at least 90/s')).toBe('MetThroughput at least 90/s, was 100.045/s')
+    expect(verdict('Throughput at least 90/s')).toBe('MetThroughput at least 90/s, was 100/s')
   })
 
   it('says it passed when every Threshold was met', async () => {

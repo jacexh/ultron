@@ -183,22 +183,23 @@ func (s ThresholdSpec) Threshold() (Threshold, error) {
 	return t, t.validate()
 }
 
-// String names the Threshold, for example "login p99 <= 200ms".
+// String words the Threshold as the Web interface does, for example "login
+// p99 at most 200 ms" or "failure ratio at most 1%".
 func (t Threshold) String() string {
 	s := t.spec
-	target := s.Attacker
-	if target == "" {
-		target = "all"
+	who := ""
+	if s.Attacker != "" {
+		who = s.Attacker + " "
 	}
 	switch s.Kind {
 	case ThresholdQuantile:
-		return fmt.Sprintf("%s %s <= %v", target, quantileLabel(s.Quantile), s.Duration)
+		return who + quantileLabel(s.Quantile) + " at most " + responseTimeWords(s.Duration)
 	case ThresholdFailureRatio:
-		return fmt.Sprintf("%s failure ratio <= %v", target, s.Value)
+		return who + "failure ratio at most " + percentWords(s.Value)
 	case ThresholdThroughput:
-		return fmt.Sprintf("%s throughput >= %v/s", target, s.Value)
+		return who + "throughput at least " + rateWords(s.Value)
 	case ThresholdDroppedRatio:
-		return fmt.Sprintf("dropped ratio <= %v", s.Value)
+		return "dropped ratio at most " + percentWords(s.Value)
 	case ThresholdNoWarnings:
 		return "no warnings"
 	case ThresholdCustom:
@@ -207,9 +208,69 @@ func (t Threshold) String() string {
 	return string(s.Kind)
 }
 
+// The words of the figures of a Threshold. They are those of the Web
+// interface (web/src/lib/format.ts and run.ts): keep them in step.
+
 // quantileLabel is "p99" for 0.99, "p99.9" for 0.999.
 func quantileLabel(q float64) string {
 	return "p" + strconv.FormatFloat(math.Round(q*1e6)/1e4, 'f', -1, 64)
+}
+
+// responseTimeWords is 0.42 ms, 3.4 ms, 132 ms, 1 s or 1.29 s.
+func responseTimeWords(d time.Duration) string {
+	if d >= time.Second {
+		return strconv.FormatFloat(math.Round(d.Seconds()*100)/100, 'f', -1, 64) + " s"
+	}
+	ms := float64(d) / float64(time.Millisecond)
+	switch {
+	case ms == 0:
+		return "0 ms"
+	case ms < 1:
+		return strconv.FormatFloat(ms, 'f', 2, 64) + " ms"
+	case ms < 10:
+		return strconv.FormatFloat(ms, 'f', 1, 64) + " ms"
+	}
+	return strconv.FormatFloat(math.Round(ms), 'f', 0, 64) + " ms"
+}
+
+// percentWords is a ratio as a percentage to three decimals at most: 1.25%.
+func percentWords(r float64) string {
+	return strconv.FormatFloat(math.Round(r*1e5)/1e3, 'f', -1, 64) + "%"
+}
+
+// rateWords is a rate per second: 0.5/s, 137/s, 1,500/s.
+func rateWords(r float64) string {
+	if r < 10 {
+		return strconv.FormatFloat(math.Round(r*10)/10, 'f', -1, 64) + "/s"
+	}
+	digits := strconv.FormatFloat(math.Round(r), 'f', 0, 64)
+	for i := len(digits) - 3; i > 0; i -= 3 {
+		digits = digits[:i] + "," + digits[i:]
+	}
+	return digits + "/s"
+}
+
+// observedWords is the value a Threshold was checked against, in the words
+// of its limit; empty when there is none.
+func observedWords(r ThresholdResult) string {
+	if r.Observed == nil {
+		return ""
+	}
+	v := *r.Observed
+	switch r.Spec.Kind {
+	case ThresholdQuantile:
+		return responseTimeWords(time.Duration(v))
+	case ThresholdFailureRatio, ThresholdDroppedRatio:
+		return percentWords(v)
+	case ThresholdThroughput:
+		return rateWords(v)
+	case ThresholdNoWarnings:
+		if v == 1 {
+			return "1 warning"
+		}
+		return strconv.FormatFloat(v, 'f', 0, 64) + " warnings"
+	}
+	return strconv.FormatFloat(v, 'g', -1, 64)
 }
 
 func (t Threshold) validate() error {
@@ -271,9 +332,12 @@ type ThresholdResult struct {
 	Threshold string
 	Spec      ThresholdSpec
 	Verdict   Verdict
-	// Observed is the value checked, for example "212ms"; empty when
-	// undecided and for custom Thresholds.
-	Observed string
+	// Observed is the value checked, in the unit of the limit: nanoseconds
+	// for ThresholdQuantile, a ratio for ThresholdFailureRatio and
+	// ThresholdDroppedRatio, Attacks per second for ThresholdThroughput, a
+	// number of warnings for ThresholdNoWarnings. Nil when undecided and for
+	// custom Thresholds.
+	Observed *float64
 }
 
 // thresholdsOf returns the Thresholds that apply to Stage i: the Plan's,
@@ -286,34 +350,38 @@ func (p *Plan) thresholdsOf(i int) []Threshold {
 // is the number of warnings raised so far.
 func (t Threshold) judge(seg *SegmentReport, m LoadModel, warnings int) ThresholdResult {
 	res := ThresholdResult{Threshold: t.String(), Spec: t.spec, Verdict: VerdictFailed}
+	var observed float64
 	passed := false
 	s := t.spec
 	switch s.Kind {
 	case ThresholdQuantile:
 		d := responseTimesOf(seg, s.Attacker, m).Quantile(s.Quantile)
-		res.Observed, passed = durationText(d), d <= s.Duration
+		observed, passed = float64(d), d <= s.Duration
 	case ThresholdFailureRatio:
 		r := seg.Total.FailureRatio
 		if s.Attacker != "" {
 			r = rowNamed(seg, s.Attacker).FailureRatio
 		}
-		res.Observed, passed = strconv.FormatFloat(r, 'g', 6, 64), r <= s.Value
+		observed, passed = r, r <= s.Value
 	case ThresholdThroughput:
 		r := seg.Total.Throughput
 		if s.Attacker != "" {
 			r = rowNamed(seg, s.Attacker).Throughput
 		}
-		res.Observed, passed = strconv.FormatFloat(r, 'g', 6, 64)+"/s", r >= s.Value
+		observed, passed = r, r >= s.Value
 	case ThresholdDroppedRatio:
 		r := 0.0
 		if seg.Dropped != nil {
 			r = seg.Dropped.Ratio
 		}
-		res.Observed, passed = strconv.FormatFloat(r, 'g', 6, 64), r <= s.Value
+		observed, passed = r, r <= s.Value
 	case ThresholdNoWarnings:
-		res.Observed, passed = strconv.Itoa(warnings)+" warnings", warnings == 0
+		observed, passed = float64(warnings), warnings == 0
 	case ThresholdCustom:
 		passed = t.custom(seg)
+	}
+	if s.Kind != ThresholdCustom {
+		res.Observed = &observed
 	}
 	if passed {
 		res.Verdict = VerdictPassed
@@ -456,8 +524,8 @@ func (r *runState) abortOnFail(now time.Time, grace time.Duration) bool {
 		if res := t.judge(seg, st.stage.Load, r.warnings()); res.Verdict == VerdictFailed {
 			r.endReason = EndThresholdFailed
 			r.endDetail = fmt.Sprintf("threshold %q was not met on stage %d", res.Threshold, r.current)
-			if res.Observed != "" {
-				r.endDetail += ": observed " + res.Observed
+			if o := observedWords(res); o != "" {
+				r.endDetail += ": observed " + o
 			}
 			return true
 		}

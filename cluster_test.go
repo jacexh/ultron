@@ -446,7 +446,7 @@ func TestARunIsAbortedWhenFewerWorkersThanTheMinimumRemain(t *testing.T) {
 		if report.Attackers[0].Attacks == 0 {
 			t.Error("no Attacks counted, want those reported before the abort")
 		}
-		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"failure ratio at most 0%": ultron.VerdictUndecided})
 		if code := ultron.ExitCode(report, err); code != 2 {
 			t.Errorf("ExitCode = %d, want 2", code)
 		}

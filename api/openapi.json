@@ -780,7 +780,7 @@
         "properties": {
           "Threshold": {
             "type": "string",
-            "description": "Names the Threshold, for example \"login p99 <= 200ms\"."
+            "description": "Words the Threshold, for example \"login p99 at most 200 ms\"."
           },
           "Spec": {
             "$ref": "#/components/schemas/ThresholdSpec"
@@ -789,8 +789,11 @@
             "$ref": "#/components/schemas/Verdict"
           },
           "Observed": {
-            "type": "string",
-            "description": "The value checked, for example \"212ms\"; empty when undecided."
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "The value checked, in the unit of the limit: nanoseconds for a quantile, a ratio for the failure and dropped ratios, Attacks per second for the throughput, a number of warnings for no_warnings. Null when undecided and for custom Thresholds."
           }
         },
         "required": [

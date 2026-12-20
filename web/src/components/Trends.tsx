@@ -2,7 +2,7 @@ import { Chip, Typography } from '@heroui/react'
 import type { ReactNode } from 'react'
 import { Area, AreaChart, CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import type { ThresholdResult } from '../api/types'
-import { clockSpan, ms as msText, percent, rate } from '../lib/format'
+import { clockSpan, ms as msText, percent, rate, sentence } from '../lib/format'
 import { observedText, thresholdText, type ChartPoint, type StageView } from '../lib/run'
 import { Pick } from './fields'
 
@@ -35,8 +35,8 @@ export function Verdicts({ results }: { results: ThresholdResult[] }) {
         <li key={i} className="flex flex-wrap items-center gap-2 text-sm">
           <VerdictChip verdict={r.Verdict} />
           <span>
-            {thresholdText(r.Spec)}
-            {r.Observed && <span className="num text-muted">, was {observedText(r)}</span>}
+            {r.Spec.Attacker ? thresholdText(r.Spec) : sentence(thresholdText(r.Spec))}
+            {observedText(r) && <span className="num text-muted">, was {observedText(r)}</span>}
           </span>
         </li>
       ))}

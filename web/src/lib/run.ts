@@ -8,7 +8,7 @@
 
 import type { AttackerPoint, Distribution, Plan, Report, RunEvent, RunState, StageReport, ThresholdResult, ThresholdSpec, TimePoint, Verdict } from '../api/types'
 import { type CurveStage, layout, standInLength } from './curve'
-import { count, isSet, level, list, percent, quantileName, rate, responseTime, span, timeOfDay } from './format'
+import { count, isSet, level, list, quantileName, rate, responseTime, sentence, span, timeOfDay } from './format'
 
 const ms = (iso: string) => Date.parse(iso)
 
@@ -21,34 +21,47 @@ const NS_PER_MS = 1e6
 
 // ---------- Thresholds ----------
 
-const pct = (r: number) => `${Number((r * 100).toFixed(3))}%`
-const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
+// The words of a Threshold are those of the Controller (Threshold.String
+// and observedWords in threshold.go): keep them in step.
 
-/** A Threshold in words: "search p99 at most 60 ms", "Failure ratio at most 1%". */
+const pct = (r: number) => `${Number((r * 100).toFixed(3))}%`
+
+/** A Threshold in words: "search p99 at most 60 ms", "failure ratio at most 1%". */
 export function thresholdText(t: ThresholdSpec): string {
   const who = t.Attacker ? `${t.Attacker} ` : ''
   switch (t.Kind) {
     case 'quantile':
       return `${who}${quantileName(t.Quantile)} at most ${responseTime(t.Duration)}`
     case 'failure_ratio':
-      return capitalize(`${who}failure ratio at most ${pct(t.Value)}`)
+      return `${who}failure ratio at most ${pct(t.Value)}`
     case 'throughput':
-      return capitalize(`${who}throughput at least ${rate(t.Value)}`)
+      return `${who}throughput at least ${rate(t.Value)}`
     case 'dropped_ratio':
-      return `Dropped at most ${pct(t.Value)}`
+      return `dropped ratio at most ${pct(t.Value)}`
     case 'no_warnings':
-      return 'No warnings'
+      return 'no warnings'
     case 'custom':
       return t.Name
   }
 }
 
-/** The value a Threshold was checked against, as the page writes it. */
+/** The value a Threshold was checked against, in the words of its limit; '' when there is none. */
 export function observedText(r: ThresholdResult): string {
-  if (!r.Observed) return ''
-  const v = Number(r.Observed)
-  if ((r.Spec.Kind === 'failure_ratio' || r.Spec.Kind === 'dropped_ratio') && Number.isFinite(v)) return percent(v)
-  return r.Observed
+  const v = r.Observed
+  if (v === null || v === undefined) return ''
+  switch (r.Spec.Kind) {
+    case 'quantile':
+      return responseTime(v)
+    case 'failure_ratio':
+    case 'dropped_ratio':
+      return pct(v)
+    case 'throughput':
+      return rate(v)
+    case 'no_warnings':
+      return v === 1 ? '1 warning' : `${v} warnings`
+    case 'custom':
+      return String(v)
+  }
 }
 
 /** Why a Threshold is not met: "search p99 is over its limit". */
@@ -75,7 +88,7 @@ export function stageThresholds(plan: Plan | null, report: Report, i: number): T
   const st = report.Stages?.[i]
   if (st?.Thresholds?.length) return st.Thresholds
   const specs = [...(plan?.Thresholds ?? []), ...(plan?.Stages?.[i]?.Thresholds ?? [])]
-  return specs.map((Spec) => ({ Threshold: thresholdText(Spec), Spec, Verdict: 'undecided' as Verdict, Observed: '' }))
+  return specs.map((Spec) => ({ Threshold: thresholdText(Spec), Spec, Verdict: 'undecided' as Verdict, Observed: null }))
 }
 
 // ---------- Time points ----------
@@ -353,7 +366,7 @@ export function conclusion(run: RunState, nowMs: number): Conclusion {
     return anyThreshold ? { tone: 'success', sub, title: 'Passing so far: every threshold is met' } : { tone: 'accent', sub, title: 'Running, with no thresholds set' }
   }
   const ran = isSet(report.EndTime) ? (ms(report.EndTime) - ms(report.StartTime)) * NS_PER_MS : 0
-  const sub = `${report.Plan}, ran ${span(ran)}${isSet(report.EndTime) ? `, ended ${timeOfDay(report.EndTime)}` : ''}.${report.EndDetail ? ` ${capitalize(report.EndDetail)}.` : ''}`
+  const sub = `${report.Plan}, ran ${span(ran)}${isSet(report.EndTime) ? `, ended ${timeOfDay(report.EndTime)}` : ''}.${report.EndDetail ? ` ${sentence(report.EndDetail)}.` : ''}`
   if (report.Verdict === 'passed') return { tone: 'success', sub, title: anyThreshold ? 'Passed: every threshold was met' : 'Passed: it completed, with no thresholds set' }
   if (failed.length) {
     const stopped = report.EndReason === 'threshold failed' ? ', so the run was stopped' : ''

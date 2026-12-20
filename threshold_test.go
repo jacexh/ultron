@@ -48,7 +48,7 @@ func TestAPlanPassesWhenItsDurationThresholdIsMetAndFailsWhenNot(t *testing.T) {
 		pass := closedPlan(1, 3*time.Second)
 		pass.Threshold(ultron.For("login").P99().AtMost(150 * time.Millisecond))
 		report := runLocal(t, pass, mix)
-		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"login p99 <= 150ms": ultron.VerdictPassed})
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"login p99 at most 150 ms": ultron.VerdictPassed})
 		if report.Verdict != ultron.VerdictPassed {
 			t.Errorf("Verdict = %q, want passed", report.Verdict)
 		}
@@ -59,7 +59,7 @@ func TestAPlanPassesWhenItsDurationThresholdIsMetAndFailsWhenNot(t *testing.T) {
 		fail := closedPlan(1, 3*time.Second)
 		fail.Threshold(ultron.For("login").P99().AtMost(50 * time.Millisecond))
 		report = runLocal(t, fail, mix)
-		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"login p99 <= 50ms": ultron.VerdictFailed})
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"login p99 at most 50 ms": ultron.VerdictFailed})
 		if report.Verdict != ultron.VerdictFailed {
 			t.Errorf("Verdict = %q, want failed", report.Verdict)
 		}
@@ -84,7 +84,7 @@ func TestDurationThresholdsLookAtTheSuccessfulAttacksOnly(t *testing.T) {
 		plan := closedPlan(1, 5*time.Second)
 		plan.Threshold(ultron.ForAll().Quantile(1).AtMost(100 * time.Millisecond))
 		report := runLocal(t, plan, mix)
-		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all p100 <= 100ms": ultron.VerdictPassed})
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"p100 at most 100 ms": ultron.VerdictPassed})
 	})
 }
 
@@ -110,12 +110,17 @@ func TestUnderTheOpenModelDurationThresholdsLookAtTheResponseTime(t *testing.T) 
 		)
 		report := runLocal(t, plan, mix, stall)
 		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
-			"a p100 <= 500ms": ultron.VerdictFailed,
-			"a p100 <= 800ms": ultron.VerdictPassed,
-			"no warnings":     ultron.VerdictFailed,
+			"a p100 at most 500 ms": ultron.VerdictFailed,
+			"a p100 at most 800 ms": ultron.VerdictPassed,
+			"no warnings":           ultron.VerdictFailed,
 		})
-		if got, err := time.ParseDuration(report.Stages[0].Thresholds[0].Observed); err != nil || got < 650*time.Millisecond {
-			t.Errorf("Observed = %q, want about 700ms", report.Stages[0].Thresholds[0].Observed)
+		// The value observed is in the unit of the limit: nanoseconds here,
+		// a number of warnings there.
+		if got := report.Stages[0].Thresholds[0].Observed; got == nil || time.Duration(*got) < 650*time.Millisecond {
+			t.Errorf("Observed = %v, want about 700ms", got)
+		}
+		if got := report.Stages[0].Thresholds[2].Observed; got == nil || *got < 1 {
+			t.Errorf("Observed warnings = %v, want at least 1", got)
 		}
 	})
 }
@@ -144,10 +149,10 @@ func TestPlanThresholdsApplyToEveryStageAndStageThresholdsToTheirOwnSteadySegmen
 		if max := report.Stages[0].Ramp.Attackers[0].ServiceTime.Max(); max != 1500*time.Millisecond {
 			t.Fatalf("Ramp max Service Time = %v, want 1.5s", max)
 		}
-		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all p99 <= 200ms": ultron.VerdictPassed})
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"p99 at most 200 ms": ultron.VerdictPassed})
 		assertVerdicts(t, report, 1, map[string]ultron.Verdict{
-			"all p99 <= 200ms": ultron.VerdictPassed,
-			"all p99 <= 50ms":  ultron.VerdictFailed,
+			"p99 at most 200 ms": ultron.VerdictPassed,
+			"p99 at most 50 ms":  ultron.VerdictFailed,
 		})
 		if report.Verdict != ultron.VerdictFailed || ultron.ExitCode(report, nil) != 1 {
 			t.Errorf("Verdict, ExitCode = %q, %d; want failed, 1", report.Verdict, ultron.ExitCode(report, nil))
@@ -177,12 +182,12 @@ func TestFailureRatioAndThroughputThresholdsTargetOneAttackerOrAll(t *testing.T)
 		)
 		report := runLocal(t, plan, mix)
 		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
-			"ok failure ratio <= 0":    ultron.VerdictPassed,
-			"bad failure ratio <= 0.9": ultron.VerdictFailed,
-			"all failure ratio <= 0.6": ultron.VerdictPassed,
-			"all failure ratio <= 0.4": ultron.VerdictFailed,
-			"all throughput >= 19/s":   ultron.VerdictPassed,
-			"ok throughput >= 15/s":    ultron.VerdictFailed,
+			"ok failure ratio at most 0%":   ultron.VerdictPassed,
+			"bad failure ratio at most 90%": ultron.VerdictFailed,
+			"failure ratio at most 60%":     ultron.VerdictPassed,
+			"failure ratio at most 40%":     ultron.VerdictFailed,
+			"throughput at least 19/s":      ultron.VerdictPassed,
+			"ok throughput at least 15/s":   ultron.VerdictFailed,
 		})
 	})
 }
@@ -199,13 +204,13 @@ func TestDroppedRatioThreshold(t *testing.T) {
 		plan.Threshold(ultron.ForAll().DroppedRatio().AtMost(0.5), ultron.ForAll().DroppedRatio().AtMost(0.4))
 		report := runLocal(t, plan, mix)
 		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
-			"dropped ratio <= 0.5": ultron.VerdictPassed,
-			"dropped ratio <= 0.4": ultron.VerdictFailed,
+			"dropped ratio at most 50%": ultron.VerdictPassed,
+			"dropped ratio at most 40%": ultron.VerdictFailed,
 		})
 		// The Closed Model drops nothing.
 		assertVerdicts(t, report, 1, map[string]ultron.Verdict{
-			"dropped ratio <= 0.5": ultron.VerdictPassed,
-			"dropped ratio <= 0.4": ultron.VerdictPassed,
+			"dropped ratio at most 50%": ultron.VerdictPassed,
+			"dropped ratio at most 40%": ultron.VerdictPassed,
 		})
 	})
 }
@@ -252,7 +257,7 @@ func TestAStageEndingDuringItsRampLeavesItsThresholdsUndecidedAndTheRunFails(t *
 		})
 		plan.Threshold(ultron.ForAll().FailureRatio().AtMost(0))
 		report := runLocal(t, plan, mix)
-		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"failure ratio at most 0%": ultron.VerdictUndecided})
 		if report.EndReason != ultron.EndCompleted || report.Verdict != ultron.VerdictFailed {
 			t.Errorf("EndReason, Verdict = %q, %q; want completed, failed", report.EndReason, report.Verdict)
 		}
@@ -274,9 +279,9 @@ func TestAnAbortedRunFailsAndJudgesOnlyTheSegmentsFinalizedBeforeTheAbort(t *tes
 		)
 		plan.Threshold(ultron.ForAll().FailureRatio().AtMost(0))
 		report := abortAfter(t, 3500*time.Millisecond, plan, mixOf(newAttacker("a", sleeping(100*time.Millisecond))))
-		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictPassed})
-		assertVerdicts(t, report, 1, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
-		assertVerdicts(t, report, 2, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"failure ratio at most 0%": ultron.VerdictPassed})
+		assertVerdicts(t, report, 1, map[string]ultron.Verdict{"failure ratio at most 0%": ultron.VerdictUndecided})
+		assertVerdicts(t, report, 2, map[string]ultron.Verdict{"failure ratio at most 0%": ultron.VerdictUndecided})
 		if report.Verdict != ultron.VerdictFailed {
 			t.Errorf("Verdict = %q, want failed", report.Verdict)
 		}
@@ -285,6 +290,25 @@ func TestAnAbortedRunFailsAndJudgesOnlyTheSegmentsFinalizedBeforeTheAbort(t *tes
 		}
 	})
 }
+
+func TestAThresholdIsWordedAsTheWebInterfaceWordsIt(t *testing.T) {
+	for th, want := range map[*ultron.Threshold]string{
+		ptr(ultron.For("login").P99().AtMost(200 * time.Millisecond)):     "login p99 at most 200 ms",
+		ptr(ultron.ForAll().P999().AtMost(1290 * time.Millisecond)):       "p99.9 at most 1.29 s",
+		ptr(ultron.ForAll().Quantile(0.5).AtMost(420 * time.Microsecond)): "p50 at most 0.42 ms",
+		ptr(ultron.For("search").FailureRatio().AtMost(0.0125)):           "search failure ratio at most 1.25%",
+		ptr(ultron.ForAll().Throughput().AtLeast(1500)):                   "throughput at least 1,500/s",
+		ptr(ultron.ForAll().Throughput().AtLeast(0.5)):                    "throughput at least 0.5/s",
+		ptr(ultron.ForAll().DroppedRatio().AtMost(0.001)):                 "dropped ratio at most 0.1%",
+		ptr(ultron.NoWarnings()):                                          "no warnings",
+	} {
+		if got := th.String(); got != want {
+			t.Errorf("%+v reads %q, want %q", th.Spec(), got, want)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
 
 func TestExitCodeIsTwoWhenTheRunCouldNotRun(t *testing.T) {
 	if code := ultron.ExitCode(nil, errors.New("no Mix")); code != 2 {
@@ -326,7 +350,7 @@ func TestAThresholdSetToAbortOnFailAbortsTheRunAfterTheGracePeriodOfTheSteadySeg
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
-		if report.EndReason != ultron.EndThresholdFailed || !strings.Contains(report.EndDetail, "all failure ratio <= 0.1") {
+		if report.EndReason != ultron.EndThresholdFailed || !strings.Contains(report.EndDetail, "failure ratio at most 10%") {
 			t.Errorf("EndReason, EndDetail = %q, %q; want the Threshold that failed", report.EndReason, report.EndDetail)
 		}
 		if got := report.EndTime.Sub(start); got != 15*time.Second {
@@ -338,7 +362,7 @@ func TestAThresholdSetToAbortOnFailAbortsTheRunAfterTheGracePeriodOfTheSteadySeg
 		// Stage 0 was interrupted: none of its Thresholds is judged on its
 		// partial data, the one that aborted the Run included.
 		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
-			"all p99 <= 1s": ultron.VerdictUndecided, "all failure ratio <= 0.1": ultron.VerdictUndecided})
+			"p99 at most 1 s": ultron.VerdictUndecided, "failure ratio at most 10%": ultron.VerdictUndecided})
 		if report.Verdict != ultron.VerdictFailed {
 			t.Errorf("Verdict = %q, want failed", report.Verdict)
 		}
@@ -442,7 +466,7 @@ func TestBuiltInOutputsShowTheVerdicts(t *testing.T) {
 		}
 		stage0 := strings.Join(section(t, strings.Join(summary, "\n"), "Stage 0", "Stage 1"), "\n")
 		// Stage 0 was interrupted by the abort: its Thresholds are undecided.
-		for _, want := range []string{"undecided  all p99 <= 1s", "undecided  checkout failure ratio <= 0.1"} {
+		for _, want := range []string{"undecided  p99 at most 1 s", "undecided  checkout failure ratio at most 10%"} {
 			if !strings.Contains(stage0, want) {
 				t.Errorf("stage 0 summary has no %q:\n%s", want, stage0)
 			}

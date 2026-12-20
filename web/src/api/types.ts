@@ -95,7 +95,8 @@ export interface ThresholdResult {
   Threshold: string
   Spec: ThresholdSpec
   Verdict: Verdict
-  Observed: string
+  /** The value checked, in the unit of the limit (ns, ratio, per second, warnings); null when undecided or custom. */
+  Observed: number | null
 }
 
 export interface QuantileValue {
