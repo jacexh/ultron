@@ -312,14 +312,14 @@ func TestPrometheusOutputExposesCountersQuantilesAndCurrentLevels(t *testing.T) 
 		cur := map[string]string{"attacker": "login", "stage": "1"}
 		for _, q := range last.Attackers[1].Quantiles {
 			cur := map[string]string{"attacker": "login", "stage": "1", "quantile": strconv.FormatFloat(q.Quantile, 'g', -1, 64)}
-			if got := one(t, samples, "ultron_attack_duration_seconds", cur); got != q.Value.Seconds() || got == 0 {
+			if got := one(t, samples, "ultron_response_time_seconds", cur); got != q.Value.Seconds() || got == 0 {
 				t.Errorf("login %v = %v, want %v", cur["quantile"], got, q.Value.Seconds())
 			}
 		}
-		if n := len(find(samples, "ultron_attack_duration_seconds", map[string]string{"attacker": "login"})); n != 5 {
+		if n := len(find(samples, "ultron_response_time_seconds", map[string]string{"attacker": "login"})); n != 5 {
 			t.Errorf("%d login quantile series, want the 5 default quantiles of Stage 1 only", n)
 		}
-		assertNear(t, "browse p50", one(t, samples, "ultron_step_duration_seconds", map[string]string{"attacker": "checkout", "step": "browse", "stage": "1", "quantile": "0.5"}), 0.1, 0.01)
+		assertNear(t, "browse p50", one(t, samples, "ultron_step_service_time_seconds", map[string]string{"attacker": "checkout", "step": "browse", "stage": "1", "quantile": "0.5"}), 0.1, 0.01)
 		if got := one(t, samples, "ultron_throughput", cur); got != last.Attackers[1].Throughput {
 			t.Errorf("throughput = %v, want %v", got, last.Attackers[1].Throughput)
 		}
@@ -337,7 +337,7 @@ func TestPrometheusOutputExposesCountersQuantilesAndCurrentLevels(t *testing.T) 
 		synctest.Wait()
 		samples = scrape(t, prom)
 		// Once the Run is over, the gauges no longer show its last values.
-		for _, name := range []string{"ultron_attack_duration_seconds", "ultron_step_duration_seconds", "ultron_throughput",
+		for _, name := range []string{"ultron_response_time_seconds", "ultron_step_service_time_seconds", "ultron_throughput",
 			"ultron_target_concurrency", "ultron_start_lag_max_seconds", "ultron_workers_online"} {
 			if got := find(samples, name, nil); len(got) != 0 {
 				t.Errorf("%s after the Run = %v, want no series", name, got)

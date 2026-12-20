@@ -26,10 +26,12 @@ import (
 //   - ultron_step_executions_total, ultron_step_failures_total: the same
 //     for Steps, by attacker, step and stage.
 //   - ultron_dropped_total: a counter of Dropped Attacks by stage.
-//   - ultron_attack_duration_seconds, ultron_step_duration_seconds: gauges
-//     with the quantiles of the most recent time point, one series per
-//     quantile, of the successful Attacks or Steps; NaN when none succeeded
-//     in it. They are the Response Time under the Open Model.
+//   - ultron_response_time_seconds: gauges with the quantiles of the
+//     Response Time of the successful Attacks in the most recent time point,
+//     one series per quantile; NaN when none succeeded in it. Under the
+//     Closed Model the Response Time is the Service Time.
+//   - ultron_step_service_time_seconds: the same for the Service Time of
+//     the successful executions of each Step.
 //   - ultron_throughput: a gauge of Attacks per second in the most recent
 //     time point, by attacker.
 //   - ultron_target_concurrency or ultron_target_arrival_rate: a gauge of
@@ -190,17 +192,17 @@ func (o *PrometheusOutput) write(b *bytes.Buffer) {
 	}
 	stage := stageLabel(p.Stage)
 	quantile := func(q float64) promLabel { return promLabel{"quantile", strconv.FormatFloat(q, 'g', -1, 64)} }
-	family("ultron_attack_duration_seconds", "gauge", "Quantiles of the duration of the successful Attacks in the most recent time point.")
+	family("ultron_response_time_seconds", "gauge", "Quantiles of the Response Time of the successful Attacks in the most recent time point.")
 	for _, a := range p.Attackers {
 		for _, q := range a.Quantiles {
-			sample("ultron_attack_duration_seconds", promSeconds(q, a.Attacks-a.Failures), attackerLabel(a.Name), stage, quantile(q.Quantile))
+			sample("ultron_response_time_seconds", promSeconds(q, a.Attacks-a.Failures), attackerLabel(a.Name), stage, quantile(q.Quantile))
 		}
 	}
-	family("ultron_step_duration_seconds", "gauge", "Quantiles of the Service Time of the successful Step executions in the most recent time point.")
+	family("ultron_step_service_time_seconds", "gauge", "Quantiles of the Service Time of the successful Step executions in the most recent time point.")
 	for _, a := range p.Attackers {
 		for _, s := range a.Steps {
 			for _, q := range s.Quantiles {
-				sample("ultron_step_duration_seconds", promSeconds(q, s.Count-s.Failures), attackerLabel(a.Name), stepLabel(s.Name), stage, quantile(q.Quantile))
+				sample("ultron_step_service_time_seconds", promSeconds(q, s.Count-s.Failures), attackerLabel(a.Name), stepLabel(s.Name), stage, quantile(q.Quantile))
 			}
 		}
 	}

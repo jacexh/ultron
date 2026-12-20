@@ -24,9 +24,9 @@ type Threshold struct {
 type ThresholdKind string
 
 const (
-	// ThresholdQuantile: a quantile of the duration of the successful
-	// Attacks is at most a limit. The duration is the Response Time under
-	// the Open Model and the Service Time under the Closed Model.
+	// ThresholdQuantile: a quantile of the Response Time of the successful
+	// Attacks is at most a limit. Under the Closed Model the Response Time
+	// is the Service Time.
 	ThresholdQuantile ThresholdKind = "quantile"
 	// ThresholdFailureRatio: the Failure Ratio is at most a limit.
 	ThresholdFailureRatio ThresholdKind = "failure_ratio"
@@ -74,15 +74,14 @@ func For(attacker string) ThresholdTarget { return ThresholdTarget{attacker: att
 // ForAll targets all Attackers together.
 func ForAll() ThresholdTarget { return ThresholdTarget{} }
 
-// DurationCondition is a quantile of the duration of the successful Attacks,
-// waiting for its limit.
+// DurationCondition is a quantile of the Response Time of the successful
+// Attacks, waiting for its limit.
 type DurationCondition struct {
 	spec ThresholdSpec
 }
 
-// Quantile checks quantile q, in (0, 1], of the duration of the successful
-// Attacks: the Response Time under the Open Model, the Service Time under
-// the Closed one.
+// Quantile checks quantile q, in (0, 1], of the Response Time of the
+// successful Attacks; under the Closed Model it is the Service Time.
 func (t ThresholdTarget) Quantile(q float64) DurationCondition {
 	return DurationCondition{ThresholdSpec{Attacker: t.attacker, Kind: ThresholdQuantile, Quantile: q}}
 }
@@ -291,7 +290,7 @@ func (t Threshold) judge(seg *SegmentReport, m LoadModel, warnings int) Threshol
 	s := t.spec
 	switch s.Kind {
 	case ThresholdQuantile:
-		d := durationsOf(seg, s.Attacker, m).Quantile(s.Quantile)
+		d := responseTimesOf(seg, s.Attacker, m).Quantile(s.Quantile)
 		res.Observed, passed = durationText(d), d <= s.Duration
 	case ThresholdFailureRatio:
 		r := seg.Total.FailureRatio
@@ -322,10 +321,10 @@ func (t Threshold) judge(seg *SegmentReport, m LoadModel, warnings int) Threshol
 	return res
 }
 
-// durationsOf returns the distribution of the durations of the successful
-// Attacks of attacker (all when empty) in seg: the Response Time under the
-// Open Model, the Service Time under the Closed one.
-func durationsOf(seg *SegmentReport, attacker string, m LoadModel) *Distribution {
+// responseTimesOf returns the distribution of the Response Times of the
+// successful Attacks of attacker (all when empty) in seg; under the Closed
+// Model they are the Service Times.
+func responseTimesOf(seg *SegmentReport, attacker string, m LoadModel) *Distribution {
 	_, open := m.(OpenModel)
 	out := newDistribution()
 	for _, row := range seg.Attackers {

@@ -359,11 +359,11 @@ type AttackerPoint struct {
 	Failures uint64
 	// Throughput is Attacks per second over the period.
 	Throughput float64
-	// Quantiles of the duration of the successful Attacks, one per
-	// configured quantile (see WithQuantiles): the Response Time under the
-	// Open Model, the Service Time under the Closed one.
+	// Quantiles of the Response Time of the successful Attacks, one per
+	// configured quantile (see WithQuantiles); under the Closed Model the
+	// Response Time is the Service Time.
 	Quantiles []QuantileValue
-	// Max is the longest of those durations.
+	// Max is the longest of those Response Times.
 	Max time.Duration
 	// Skipped is the number of Attacks that returned ErrSkip.
 	Skipped uint64
