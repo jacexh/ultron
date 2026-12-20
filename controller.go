@@ -111,7 +111,8 @@ type activeRun struct {
 	exit        *time.Timer
 	abortWait   *time.Timer
 	finalize    *time.Timer
-	aborted     <-chan struct{} // the request's ctx until the Run is aborted
+	cancelled   <-chan struct{} // the request's ctx until the Run is aborted
+	aborted     bool            // the Run was aborted
 	stopping    bool            // every Stage ended or the Run was aborted
 	err         error           // what Run returns
 }
@@ -218,7 +219,7 @@ func (c *controller) stop() bool {
 	if r == nil {
 		return false
 	}
-	if r.aborted != nil {
+	if !r.aborted {
 		r.err = errStopped
 		c.abort(time.Now())
 	}
@@ -245,10 +246,10 @@ func (c *controller) serve(ctx context.Context, l listener) {
 	for {
 		var (
 			runTick, waitC, exitC, abortWaitC, finalizeC <-chan time.Time
-			aborted, waitDone                            <-chan struct{}
+			cancelled, waitDone                          <-chan struct{}
 		)
 		if r := c.run; r != nil {
-			runTick, exitC, abortWaitC, finalizeC, aborted = r.ticker.C, timerC(r.exit), timerC(r.abortWait), timerC(r.finalize), r.aborted
+			runTick, exitC, abortWaitC, finalizeC, cancelled = r.ticker.C, timerC(r.exit), timerC(r.abortWait), timerC(r.finalize), r.cancelled
 		}
 		if q := c.waiting; q != nil {
 			waitC, waitDone = q.wait.C, q.ctx.Done()
@@ -284,7 +285,7 @@ func (c *controller) serve(ctx context.Context, l listener) {
 		case <-exitC:
 			c.run.exit = nil
 			c.startStage(c.state.current+1, time.Now())
-		case <-aborted:
+		case <-cancelled:
 			c.run.err = context.Cause(c.run.req.ctx)
 			c.abort(time.Now())
 		case now := <-abortWaitC:
@@ -311,7 +312,7 @@ func (c *controller) shutdown() {
 	if r := c.run; r != nil {
 		now := time.Now()
 		r.err = errControllerStopped
-		r.aborted = nil
+		r.aborted, r.cancelled = true, nil
 		c.mu.Lock()
 		c.state.abort(now)
 		c.mu.Unlock()
@@ -594,7 +595,7 @@ func (c *controller) startRun(q *runRequest) {
 
 	now := time.Now()
 	c.runs++
-	r := &activeRun{req: q, id: c.runs, fingerprint: fingerprint, aborted: q.ctx.Done(), ticker: time.NewTicker(c.cfg.reportInterval)}
+	r := &activeRun{req: q, id: c.runs, fingerprint: fingerprint, cancelled: q.ctx.Done(), ticker: time.NewTicker(c.cfg.reportInterval)}
 	c.run = r
 	c.mu.Lock()
 	c.outputs = newOutputSet(q.ctx, c.cfg.outputs, c.warn)
@@ -722,7 +723,7 @@ func (c *controller) ingest(s *session, rep *statsReport) {
 // periods. The end reason must be set before, unless it is a user's abort.
 func (c *controller) abort(now time.Time) {
 	r := c.run
-	r.aborted = nil
+	r.aborted, r.cancelled = true, nil
 	r.stopping = true
 	if r.exit != nil {
 		r.exit.Stop()
@@ -775,7 +776,7 @@ func (c *controller) end(now time.Time) {
 	c.run = nil
 	r.stopTimers()
 	reason := EndCompleted
-	if r.aborted == nil {
+	if r.aborted {
 		reason = EndAborted
 	}
 	c.mu.Lock()

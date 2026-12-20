@@ -42,6 +42,22 @@ func TestRunClosedStageReportsEveryCompletedAttack(t *testing.T) {
 	})
 }
 
+func TestARunWithAContextThatNeverEndsCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		report, err := ultron.Run(context.Background(), closedPlan(1, time.Second), ultron.WithMix(mix))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if report.EndReason != ultron.EndCompleted || report.Verdict != ultron.VerdictPassed {
+			t.Errorf("EndReason = %q, Verdict = %q; want completed and passed", report.EndReason, report.Verdict)
+		}
+		if code := ultron.ExitCode(report, err); code != 0 {
+			t.Errorf("ExitCode = %d, want 0", code)
+		}
+	})
+}
+
 func TestFailedAttacksCountTowardsThroughputAndFailureRatio(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Every other Attack fails; each takes 100ms. One Virtual User over
