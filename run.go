@@ -281,8 +281,8 @@ func WithWorkerWaitTimeout(d time.Duration) Option {
 // message from each other before they consider the other lost. A lost
 // Worker stops its load and discards its Virtual Users at once; the
 // Controller lets it go one report period later and divides its load among
-// the other Workers. The default is five seconds. Non-positive values are
-// ignored.
+// the other Workers. The default is five seconds, and it is at least two
+// report periods (see WithReportInterval). Non-positive values are ignored.
 func WithLossTimeout(d time.Duration) Option {
 	return func(c *config) {
 		if d > 0 {
@@ -323,6 +323,9 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	// Messages come once per report period: a shorter loss timeout would
+	// lose the other side between two of them.
+	cfg.lossTimeout = max(cfg.lossTimeout, 2*cfg.reportInterval)
 	if err := plan.validateForRun(); err != nil {
 		return nil, err
 	}

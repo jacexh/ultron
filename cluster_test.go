@@ -682,3 +682,16 @@ func TestTimePointsFollowTheTargetLevelAndTheWorkersOnline(t *testing.T) {
 		}
 	})
 }
+
+func TestALongReportIntervalStretchesTheLossTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Messages come every 10s, more than the 5s loss timeout: the
+		// timeout stretches to two report periods instead of losing the
+		// Worker between two of them.
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		report := runLocal(t, closedPlan(1, time.Minute), mix, ultron.WithReportInterval(10*time.Second))
+		if n := len(eventsOf(report, ultron.EventWorkerLeft)); n != 0 || report.EndReason != ultron.EndCompleted {
+			t.Errorf("%d Workers left, EndReason %q; want none, completed", n, report.EndReason)
+		}
+	})
+}
