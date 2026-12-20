@@ -3,6 +3,7 @@ package ultron_test
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -244,6 +245,99 @@ func TestIdleVirtualUsersAreReusedFirst(t *testing.T) {
 		runLocal(t, planOf(stage(3), stage(1), stage(3)), mix)
 		if len(seen) != 3 || !seen[0] || !seen[1] || !seen[2] {
 			t.Errorf("Virtual Users seen = %v, want 0, 1, 2", seen)
+		}
+	})
+}
+
+func TestTimeSeriesHasOnePointPerReportPeriodByCompletionTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// One Virtual User, Attacks of 2.3s. Stage 0 (0..2s) starts one
+		// Attack at 0 that completes at 2.3s; Stage 1 (2..4s) starts one at
+		// 2.3s that completes at 4.6s, ending the Run. Points are cut at 1s,
+		// 2s, 3s, 4s and, at the end, 4.6s.
+		mix := mixOf(newAttacker("a", sleeping(2300*time.Millisecond)))
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(2 * time.Second)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(2 * time.Second)},
+		)
+		start := time.Now()
+		report := runLocal(t, plan, mix, ultron.WithQuantiles(0.5, 0.99))
+
+		var times []time.Duration
+		var total uint64
+		for _, p := range report.TimeSeries {
+			times = append(times, p.Time.Sub(start))
+			row := p.Attackers[0]
+			total += row.Attacks
+			if p.Time.Sub(start) <= 2*time.Second && row.Attacks != 0 {
+				t.Errorf("point at %v has %d Attacks; an Attack counts when it completes", p.Time.Sub(start), row.Attacks)
+			}
+			if row.Attacks > 0 {
+				if q, ok := row.Quantile(0.99); !ok || math.Abs(float64(q-2300*time.Millisecond)) > 0.01*float64(2300*time.Millisecond) {
+					t.Errorf("p99 = %v, %v, want 2.3s", q, ok)
+				}
+				if len(row.Quantiles) != 2 || row.Max != 2300*time.Millisecond {
+					t.Errorf("Quantiles, Max = %v, %v; want 2 quantiles and 2.3s", row.Quantiles, row.Max)
+				}
+				assertNear(t, "point Throughput", row.Throughput, float64(row.Attacks)/p.Interval.Seconds(), 1e-9)
+			}
+		}
+		want := []time.Duration{time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second, 4600 * time.Millisecond}
+		if !slices.Equal(times, want) {
+			t.Errorf("points at %v, want %v", times, want)
+		}
+		if total != 2 {
+			t.Errorf("Attacks over all points = %d, want 2", total)
+		}
+		if cur, ok := report.Current(); !ok || cur.Time != report.TimeSeries[len(report.TimeSeries)-1].Time {
+			t.Errorf("Current() = %v, %v; want the last point", cur.Time, ok)
+		}
+	})
+}
+
+func TestReportQueriedDuringTheRunHasTheFinalStructure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Stage 0 ramps 0 → 2 over 2s and holds until 4s; Attacks take
+		// 300ms. At 3.5s the Ramp segment is final (its last Attack ended
+		// at 2.2s and the 3s report said so), Steady is still open and
+		// Stage 1 has not started.
+		mix := mixOf(newAttacker("a", sleeping(300*time.Millisecond)))
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2, Ramp: 2 * time.Second}, Exit: ultron.ExitAfter(4 * time.Second)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(time.Second)},
+		)
+		start := time.Now()
+		queried := make(chan *ultron.Report, 1)
+		snap := ultron.WithSnapshot(func(query func() *ultron.Report) {
+			go func() {
+				time.Sleep(3500 * time.Millisecond)
+				queried <- query()
+			}()
+		})
+		final := runLocal(t, plan, mix, snap)
+		live := <-queried
+
+		if live == nil {
+			t.Fatal("no live Report")
+		}
+		if !live.EndTime.IsZero() || live.EndReason != "" {
+			t.Errorf("live EndTime, EndReason = %v, %q; want unset", live.EndTime, live.EndReason)
+		}
+		s0, s1 := live.Stages[0], live.Stages[1]
+		if s0.Ramp == nil || !s0.Ramp.Final || s0.Steady == nil || s0.Steady.Final || !s0.Steady.EndTime.IsZero() {
+			t.Errorf("live stage 0 = Ramp %+v, Steady %+v; want a final Ramp and an open Steady", s0.Ramp, s0.Steady)
+		}
+		if !s1.StartTime.IsZero() || s1.Ramp != nil || s1.Steady != nil {
+			t.Errorf("live stage 1 = %+v, want not started", s1)
+		}
+		if s0.Ramp.Total != final.Stages[0].Ramp.Total {
+			t.Errorf("live final Ramp = %+v, final Report has %+v", s0.Ramp.Total, final.Stages[0].Ramp.Total)
+		}
+		if cur, ok := live.Current(); !ok || cur.Time.Sub(start) != 3*time.Second || len(live.TimeSeries) != 3 {
+			t.Errorf("live Current() at %v, %d points; want the 3s point of 3", cur.Time.Sub(start), len(live.TimeSeries))
+		}
+		if live.Total.Attacks == 0 || live.Total.Attacks >= final.Total.Attacks {
+			t.Errorf("live Attacks = %d, final %d", live.Total.Attacks, final.Total.Attacks)
 		}
 	})
 }

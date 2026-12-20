@@ -15,9 +15,11 @@ type controller struct {
 	plan *Plan
 	cfg  *config
 
-	// mu guards state, which the run loop changes and snapshot reads.
-	mu    sync.Mutex
-	state *runState
+	// mu guards state, which the run loop changes and snapshot reads, and
+	// orders what is handed to the outputs.
+	mu      sync.Mutex
+	state   *runState
+	outputs *outputSet
 }
 
 // localWorker is the index of the single Worker of a Local Run.
@@ -48,7 +50,12 @@ func (c *controller) run(ctx context.Context, l listener) (*Report, error) {
 	}
 	now := time.Now()
 	c.mu.Lock()
+	c.outputs = newOutputSet(ctx, c.cfg.outputs, c.warn)
+	defer c.outputs.cancel()
 	c.state = newRunState(c.plan, mix, c.cfg.quantiles, []int{localWorker}, now)
+	c.state.onPoint = c.timePointLocked
+	c.state.onEvent = c.eventLocked
+	c.outputs.runStart(RunInfo{Plan: c.plan.name, Stages: c.plan.Stages(), StartTime: now})
 	c.mu.Unlock()
 
 	ticker := time.NewTicker(c.cfg.reportInterval)
@@ -133,12 +140,37 @@ func (c *controller) run(ctx context.Context, l listener) (*Report, error) {
 	}
 }
 
-// finish ends the Run and returns the final Report.
+// finish ends the Run, hands the final Report to the outputs and returns it.
 func (c *controller) finish(now time.Time, reason EndReason) *Report {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.state.finish(now, reason)
-	return c.state.report(now)
+	r := c.state.report(now)
+	c.mu.Unlock()
+	c.outputs.runEnd(r, c.cfg.outputTimeout)
+	return r
+}
+
+// timePointLocked hands a time point to the outputs. c.mu is held.
+func (c *controller) timePointLocked(p TimePoint) {
+	for _, msg := range c.outputs.timePoint(p) {
+		c.eventLocked(Event{Kind: EventWarning, Time: p.Time, Message: msg}, true)
+	}
+}
+
+// eventLocked records an event and hands it to the outputs. c.mu is held.
+// fromOutput marks a warning about an output.
+func (c *controller) eventLocked(e Event, fromOutput bool) {
+	if e.Kind != EventSegmentFinalized {
+		c.state.events = append(c.state.events, e)
+	}
+	c.outputs.event(e, fromOutput)
+}
+
+// warn records a warning about an output.
+func (c *controller) warn(msg string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.eventLocked(Event{Kind: EventWarning, Time: time.Now(), Message: msg}, true)
 }
 
 // snapshot returns the Report of the Run as it stands, or nil before the Run
@@ -168,6 +200,11 @@ type runState struct {
 	series  []TimePoint
 	lastCut time.Time
 	period  statsSet // Results completed since lastCut, keyed by Attacker only
+
+	// onPoint and onEvent are told about every time point cut and every
+	// event that happens.
+	onPoint func(TimePoint)
+	onEvent func(e Event, fromOutput bool)
 }
 
 type stageState struct {
@@ -263,6 +300,9 @@ func (r *runState) maybeFinalize(seg *segmentState, now time.Time) {
 		}
 	}
 	seg.final = true
+	if rep := r.segmentReport(seg.key.stage, seg.key.phase, now); rep != nil {
+		r.onEvent(Event{Kind: EventSegmentFinalized, Time: now, Segment: rep}, false)
+	}
 }
 
 // attacksExitMet reports whether the running Stage has completed the number
@@ -306,6 +346,7 @@ func (r *runState) cutTimePoint(now time.Time) {
 	r.series = append(r.series, p)
 	r.lastCut = now
 	r.period = statsSet{}
+	r.onPoint(p)
 }
 
 // finish records the end of the Run.

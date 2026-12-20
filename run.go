@@ -14,6 +14,11 @@ type config struct {
 	mix            *Mix
 	reportInterval time.Duration
 	quantiles      []float64
+	outputs        []Output
+	outputTimeout  time.Duration
+
+	// onController, if set, is handed the Controller before the Run starts.
+	onController func(*controller)
 }
 
 const defaultReportInterval = time.Second
@@ -52,6 +57,27 @@ func WithQuantiles(qs ...float64) Option {
 	}
 }
 
+// WithOutput adds an Output that receives the results of the Run. It can be
+// given several times.
+func WithOutput(o Output) Option {
+	return func(c *config) {
+		if o != nil {
+			c.outputs = append(c.outputs, o)
+		}
+	}
+}
+
+// WithOutputTimeout sets how long a Run waits at its end for the Outputs to
+// handle the final Report. The default is ten seconds. Non-positive values
+// are ignored.
+func WithOutputTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.outputTimeout = d
+		}
+	}
+}
+
 // Run executes plan once and blocks until it ends, then returns the Report.
 // A Plan that cannot be carried out is rejected before any load starts. If
 // ctx ends first, Run aborts the Attacks in progress and returns what was
@@ -60,7 +86,7 @@ func WithQuantiles(qs ...float64) Option {
 // Run never exits the process and reads no command line, environment or
 // configuration file; everything is configured through opts.
 func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
-	cfg := config{reportInterval: defaultReportInterval, quantiles: defaultQuantiles}
+	cfg := config{reportInterval: defaultReportInterval, quantiles: defaultQuantiles, outputTimeout: defaultOutputTimeout}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
@@ -85,6 +111,9 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	wg.Go(func() { _ = w.run(ctx, l.Dial()) })
 
 	c := &controller{plan: plan, cfg: &cfg}
+	if cfg.onController != nil {
+		cfg.onController(c)
+	}
 	report, err := c.run(ctx, l)
 	cancel()
 	return report, err
