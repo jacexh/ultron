@@ -133,7 +133,7 @@ func (c *Controller) postRun(w http.ResponseWriter, r *http.Request) {
 	switch err := c.start(plan, sub.ExpectedWorkers); {
 	case err == nil:
 		c.getRunStatus(w, http.StatusCreated)
-	case errors.Is(err, errRunInProgress), errors.Is(err, errStopped):
+	case errors.Is(err, errRunInProgress), errors.Is(err, errOutputsBusy), errors.Is(err, errStopped):
 		writeError(w, http.StatusConflict, err)
 	case errors.Is(err, ErrTooFewWorkers), errors.Is(err, ErrWorkerWaitTimeout), errors.Is(err, errControllerStopped):
 		writeError(w, http.StatusServiceUnavailable, err)

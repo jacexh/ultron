@@ -22,6 +22,10 @@ var ErrWorkerWaitTimeout = errors.New("ultron: timed out waiting for the expecte
 // errRunInProgress refuses a Run while another one is going on.
 var errRunInProgress = errors.New("ultron: a Run is already in progress")
 
+// errOutputsBusy refuses a Run while the Outputs still handle the previous
+// one.
+var errOutputsBusy = errors.New("ultron: the Outputs are still handling the previous Run")
+
 // errControllerStopped is what a Run gets when its Controller stops.
 var errControllerStopped = errors.New("ultron: the Controller stopped")
 
@@ -64,6 +68,9 @@ type controller struct {
 	runs      uint64 // Runs started so far
 	run       *activeRun
 	waiting   *runRequest // a Run waiting for its Workers
+	// outputsDone is closed once the Outputs finished the latest Run; no
+	// Run starts before.
+	outputsDone chan struct{}
 }
 
 func newController(cfg *config) *controller {
@@ -322,6 +329,9 @@ func (c *controller) shutdown() {
 		q.wait.Stop()
 		q.respond(nil, errControllerStopped)
 	}
+	if c.outputsDone != nil {
+		<-c.outputsDone
+	}
 	// Hand over what is queued, for a while.
 	deadline := time.NewTimer(c.cfg.reportInterval)
 	defer deadline.Stop()
@@ -564,6 +574,10 @@ func (c *controller) request(q *runRequest) {
 		q.respond(nil, errRunInProgress)
 		return
 	}
+	if !c.outputsFinished() {
+		q.respond(nil, errOutputsBusy)
+		return
+	}
 	if len(c.sessions) >= c.wantWorkers(q) {
 		c.startRun(q)
 		return
@@ -789,8 +803,28 @@ func (c *controller) end(now time.Time) {
 	for _, i := range c.onlineIndexes() {
 		c.sessions[i].push(controllerMessage{runEnd: &runEnd{run: r.id}})
 	}
-	c.outputs.runEnd(rep, c.cfg.outputTimeout)
-	r.req.respond(rep, r.err)
+	// The Outputs may take up to the output timeout: the loop goes on
+	// meanwhile, so that the Workers keep hearing from the Controller.
+	outputs, done := c.outputs, make(chan struct{})
+	c.outputsDone = done
+	go func() {
+		defer close(done)
+		outputs.runEnd(rep, c.cfg.outputTimeout)
+		r.req.respond(rep, r.err)
+	}()
+}
+
+// outputsFinished reports whether the Outputs are done with the latest Run.
+func (c *controller) outputsFinished() bool {
+	if c.outputsDone == nil {
+		return true
+	}
+	select {
+	case <-c.outputsDone:
+		return true
+	default:
+		return false
+	}
 }
 
 // timePointLocked hands a time point to the outputs. c.mu is held.

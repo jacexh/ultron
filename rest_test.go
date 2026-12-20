@@ -724,3 +724,37 @@ func TestControllerRefusesRequestsUntilItServes(t *testing.T) {
 		t.Errorf("GET /api/v1/run before Serve: status %d: %s; want 503", status, body)
 	}
 }
+
+// slowEnd is an Output that takes its time over the final Report.
+type slowEnd struct {
+	ultron.NopOutput
+	d time.Duration
+}
+
+func (o slowEnd) OnRunEnd(ctx context.Context, _ *ultron.Report) error {
+	select {
+	case <-time.After(o.d):
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+func TestWorkersStayConnectedWhileTheOutputsFinishARun(t *testing.T) {
+	// The Outputs take ten loss timeouts over the end of the Run; the
+	// Controller keeps talking to its Workers meanwhile.
+	srv := residentServer(t, nil, ultron.WithMix(restMix()), ultron.WithLossTimeout(50*time.Millisecond),
+		ultron.WithOutput(slowEnd{d: 500 * time.Millisecond}))
+	stream := subscribe(t, srv)
+	localWorkerOnline(t, stream)
+	if status, body := call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": twoStagePlan()}); status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/run: status %d: %s", status, body)
+	}
+	stream.until(t, "the end of the Run", isState("finished"))
+	time.Sleep(600 * time.Millisecond)
+
+	var ws workersDoc
+	getJSON(t, srv, "/api/v1/workers", &ws)
+	if len(ws.Online) != 1 || ws.Online[0].Index != 0 {
+		t.Errorf("online = %+v, want the local Worker still connected as Worker 0", ws.Online)
+	}
+}
