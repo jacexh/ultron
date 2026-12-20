@@ -96,7 +96,7 @@ func (o *ConsoleOutput) OnTimePoint(_ context.Context, p TimePoint) error {
 	tabRow(tw, append(header, "MAX")...)
 	for _, a := range p.Attackers {
 		c := o.totals[a.Name]
-		row := []string{"  " + a.Name, u64(c.n), u64(c.failures), rate(a.Throughput)}
+		row := []string{"  " + a.Name, countText(c.n), countText(c.failures), rateText(a.Throughput)}
 		for _, q := range a.Quantiles {
 			row = append(row, durationText(q.Value))
 		}
@@ -166,7 +166,7 @@ func SummaryText(r *Report) string {
 }
 
 func writeTotal(b *strings.Builder, indent string, t TotalReport) {
-	fmt.Fprintf(b, "%sTotal: %d Attacks, %d Failures (%s), %s/s", indent, t.Attacks, t.Failures, percent(t.FailureRatio), rate(t.Throughput))
+	fmt.Fprintf(b, "%sTotal: %d Attacks, %d Failures (%s), %s/s", indent, t.Attacks, t.Failures, percent(t.FailureRatio), rateText(t.Throughput))
 	if t.Skipped > 0 {
 		fmt.Fprintf(b, ", %d skipped", t.Skipped)
 	}
@@ -262,9 +262,9 @@ func writeSegment(b *strings.Builder, stageStart time.Time, seg *SegmentReport) 
 		return append(out, durationText(d.Max()))
 	}
 	for _, a := range seg.Attackers {
-		tabRow(tw, append([]string{"    " + a.Name, u64(a.Attacks), u64(a.Failures), percent(a.FailureRatio), rate(a.Throughput)}, durations(primary(a))...)...)
+		tabRow(tw, append([]string{"    " + a.Name, countText(a.Attacks), countText(a.Failures), percent(a.FailureRatio), rateText(a.Throughput)}, durations(primary(a))...)...)
 		for _, s := range a.Steps {
-			tabRow(tw, append([]string{"      " + s.Name, u64(s.Count), u64(s.Failures), "-", "-"}, durations(s.ServiceTime)...)...)
+			tabRow(tw, append([]string{"      " + s.Name, countText(s.Count), countText(s.Failures), "-", "-"}, durations(s.ServiceTime)...)...)
 		}
 	}
 	tw.Flush()
@@ -280,10 +280,10 @@ func writeSegment(b *strings.Builder, stageStart time.Time, seg *SegmentReport) 
 		for _, m := range a.Metrics {
 			switch m.Kind {
 			case MetricCount:
-				fmt.Fprintf(b, "    %s %s: %d (%s/s)\n", a.Name, m.Name, m.Total, rate(m.Rate))
+				fmt.Fprintf(b, "    %s %s: %d (%s/s)\n", a.Name, m.Name, m.Total, rateText(m.Rate))
 			case MetricObserve:
 				if v := m.Values; v != nil {
-					fmt.Fprintf(b, "    %s %s: %d values, mean %s, max %s\n", a.Name, m.Name, v.Count(), num(v.Mean()), num(v.Max()))
+					fmt.Fprintf(b, "    %s %s: %d values, mean %s, max %s\n", a.Name, m.Name, v.Count(), numberText(v.Mean()), numberText(v.Max()))
 				}
 			}
 		}
@@ -368,10 +368,14 @@ func durationText(d time.Duration) string {
 	return d.Round(time.Second).String()
 }
 
-func u64(n uint64) string { return strconv.FormatUint(n, 10) }
+// countText is a count of Attacks, executions or values.
+func countText(n uint64) string { return strconv.FormatUint(n, 10) }
 
-func rate(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) }
+// rateText is a rate per second, without the unit: 12.50.
+func rateText(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) }
 
+// percent is a ratio as a percentage: 0.89%.
 func percent(v float64) string { return strconv.FormatFloat(v*100, 'f', 2, 64) + "%" }
 
-func num(v float64) string { return strconv.FormatFloat(v, 'g', 4, 64) }
+// numberText is the value of a custom metric, to four significant digits.
+func numberText(v float64) string { return strconv.FormatFloat(v, 'g', 4, 64) }

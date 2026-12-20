@@ -86,19 +86,19 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // could not start.
 func (c *Controller) start(plan *Plan, expected int) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	q := &runRequest{ctx: ctx, plan: plan, expected: expected, started: make(chan struct{})}
+	req := &runRequest{ctx: ctx, plan: plan, expected: expected, started: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
 		defer cancel()
-		_, err := c.ctl.submit(q)
+		_, err := c.ctl.submit(req)
 		done <- err
 	}()
 	select {
-	case <-q.started:
+	case <-req.started:
 		return nil
 	case err := <-done:
 		select {
-		case <-q.started:
+		case <-req.started:
 			return nil // it started, then ended at once
 		default:
 			return err

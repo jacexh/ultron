@@ -107,8 +107,8 @@ type runResult struct {
 	err    error
 }
 
-func (q *runRequest) respond(r *Report, err error) {
-	q.result <- runResult{report: r, err: err}
+func (req *runRequest) respond(r *Report, err error) {
+	req.result <- runResult{report: r, err: err}
 }
 
 // activeRun is the Run in progress.
@@ -187,16 +187,16 @@ func (c *controller) runPlan(ctx context.Context, plan *Plan) (*Report, error) {
 	return c.submit(&runRequest{ctx: ctx, plan: plan, oneShot: true})
 }
 
-// submit hands q to the loop and waits for the outcome of its Run.
-func (c *controller) submit(q *runRequest) (*Report, error) {
-	q.result = make(chan runResult, 1)
+// submit hands req to the loop and waits for the outcome of its Run.
+func (c *controller) submit(req *runRequest) (*Report, error) {
+	req.result = make(chan runResult, 1)
 	select {
-	case c.requests <- q:
+	case c.requests <- req:
 	case <-c.loopDone:
 		return nil, errControllerStopped
 	}
 	select {
-	case res := <-q.result:
+	case res := <-req.result:
 		return res.report, res.err
 	case <-c.loopDone:
 		return nil, errControllerStopped
@@ -219,10 +219,10 @@ func (c *controller) call(f func()) bool {
 // stop aborts the Run in progress, or refuses the one waiting for its
 // Workers. It returns false if there is neither. Loop goroutine only.
 func (c *controller) stop() bool {
-	if q := c.waiting; q != nil {
+	if req := c.waiting; req != nil {
 		c.waiting = nil
-		q.wait.Stop()
-		q.respond(nil, errStopped)
+		req.wait.Stop()
+		req.respond(nil, errStopped)
 		return true
 	}
 	r := c.run
@@ -261,8 +261,8 @@ func (c *controller) serve(ctx context.Context, l listener) {
 		if r := c.run; r != nil {
 			runTick, exitC, abortWaitC, finalizeC, cancelled = r.ticker.C, timerC(r.exit), timerC(r.abortWait), timerC(r.finalize), r.cancelled
 		}
-		if q := c.waiting; q != nil {
-			waitC, waitDone = q.wait.C, q.ctx.Done()
+		if req := c.waiting; req != nil {
+			waitC, waitDone = req.wait.C, req.ctx.Done()
 		}
 		select {
 		case <-ctx.Done():
@@ -271,22 +271,22 @@ func (c *controller) serve(ctx context.Context, l listener) {
 			c.admit(reg)
 		case in := <-c.inbox:
 			c.receive(in)
-		case q := <-c.requests:
-			c.request(q)
+		case req := <-c.requests:
+			c.request(req)
 		case f := <-c.calls:
 			f()
 		case now := <-hub.C:
 			c.tick(now)
 
 		case <-waitC:
-			q := c.waiting
+			req := c.waiting
 			c.waiting = nil
-			q.respond(nil, fmt.Errorf("%w: %d of %d Workers connected within %v", ErrWorkerWaitTimeout, len(c.sessions), c.wantWorkers(q), c.cfg.workerWait))
+			req.respond(nil, fmt.Errorf("%w: %d of %d Workers connected within %v", ErrWorkerWaitTimeout, len(c.sessions), c.wantWorkers(req), c.cfg.workerWait))
 		case <-waitDone:
-			q := c.waiting
+			req := c.waiting
 			c.waiting = nil
-			q.wait.Stop()
-			q.respond(nil, context.Cause(q.ctx))
+			req.wait.Stop()
+			req.respond(nil, context.Cause(req.ctx))
 
 		case now := <-runTick:
 			c.mu.Lock()
@@ -338,9 +338,9 @@ func (c *controller) shutdown() {
 		c.mu.Unlock()
 		c.end(now)
 	}
-	if q := c.waiting; q != nil {
-		q.wait.Stop()
-		q.respond(nil, errControllerStopped)
+	if req := c.waiting; req != nil {
+		req.wait.Stop()
+		req.respond(nil, errControllerStopped)
 	}
 	if c.outputsDone != nil {
 		<-c.outputsDone
@@ -473,10 +473,10 @@ func (c *controller) admit(in registered) {
 		c.mu.Unlock()
 		c.rebalance(now)
 	}
-	if q := c.waiting; q != nil && len(c.sessions) >= c.wantWorkers(q) {
+	if req := c.waiting; req != nil && len(c.sessions) >= c.wantWorkers(req) {
 		c.waiting = nil
-		q.wait.Stop()
-		c.startRun(q)
+		req.wait.Stop()
+		c.startRun(req)
 	}
 	c.pushWorkers()
 }
@@ -569,46 +569,46 @@ func (c *controller) onlineIndexes() []int {
 	return out
 }
 
-// wantWorkers is how many Workers the Run q waits for before it starts: the
+// wantWorkers is how many Workers the Run req waits for before it starts: the
 // expected number of the request or of the configuration, else the minimum
 // for a one-shot Run, which opened its listener itself, and for a Local one,
 // whose Worker connects in-process. 0 means the Run does not wait: it
 // starts at once, or is refused with fewer Workers online than the minimum.
-func (c *controller) wantWorkers(q *runRequest) int {
+func (c *controller) wantWorkers(req *runRequest) int {
 	switch {
-	case q.expected > 0:
-		return q.expected
+	case req.expected > 0:
+		return req.expected
 	case c.cfg.expectedWorkers > 0:
 		return c.cfg.expectedWorkers
-	case q.oneShot || c.cfg.local():
+	case req.oneShot || c.cfg.local():
 		return c.cfg.minWorkers
 	}
 	return 0
 }
 
 // request starts a Run, or makes it wait for the expected Workers.
-func (c *controller) request(q *runRequest) {
+func (c *controller) request(req *runRequest) {
 	if c.run != nil || c.waiting != nil {
-		q.respond(nil, errRunInProgress)
+		req.respond(nil, errRunInProgress)
 		return
 	}
 	if !c.outputsFinished() {
-		q.respond(nil, errOutputsBusy)
+		req.respond(nil, errOutputsBusy)
 		return
 	}
-	if len(c.sessions) >= c.wantWorkers(q) {
-		c.startRun(q)
+	if len(c.sessions) >= c.wantWorkers(req) {
+		c.startRun(req)
 		return
 	}
-	q.wait = time.NewTimer(c.cfg.workerWait)
-	c.waiting = q
+	req.wait = time.NewTimer(c.cfg.workerWait)
+	c.waiting = req
 }
 
-// startRun starts the Run q asks for over the Workers online.
-func (c *controller) startRun(q *runRequest) {
+// startRun starts the Run req asks for over the Workers online.
+func (c *controller) startRun(req *runRequest) {
 	online := c.onlineIndexes()
 	if len(online) < c.cfg.minWorkers {
-		q.respond(nil, fmt.Errorf("%w: %d online, the minimum is %d", ErrTooFewWorkers, len(online), c.cfg.minWorkers))
+		req.respond(nil, fmt.Errorf("%w: %d online, the minimum is %d", ErrTooFewWorkers, len(online), c.cfg.minWorkers))
 		return
 	}
 	var mix []string
@@ -620,30 +620,30 @@ func (c *controller) startRun(q *runRequest) {
 			mix = append(mix, a.name)
 		}
 	}
-	if err := q.plan.validateTargets(mix); err != nil {
-		q.respond(nil, err)
+	if err := req.plan.validateTargets(mix); err != nil {
+		req.respond(nil, err)
 		return
 	}
 
 	now := time.Now()
 	c.runs++
-	r := &activeRun{req: q, id: c.runs, fingerprint: fingerprint, cancelled: q.ctx.Done(), ticker: time.NewTicker(c.cfg.reportInterval)}
+	r := &activeRun{req: req, id: c.runs, fingerprint: fingerprint, cancelled: req.ctx.Done(), ticker: time.NewTicker(c.cfg.reportInterval)}
 	c.run = r
 	c.mu.Lock()
-	c.outputs = newOutputSet(q.ctx, c.cfg.outputs, c.warn)
-	c.state = newRunState(q.plan, mix, c.cfg, now)
+	c.outputs = newOutputSet(req.ctx, c.cfg.outputs, c.warn)
+	c.state = newRunState(req.plan, mix, c.cfg, now)
 	c.state.onPoint = c.timePointLocked
 	c.state.onEvent = c.eventLocked
 	for _, i := range online {
 		c.state.join(c.sessions[i].status(now), now, false)
 	}
 	c.phase = phaseRunning
-	c.outputs.runStart(RunInfo{Plan: q.plan.name, Stages: q.plan.Stages(), StartTime: now, Labels: c.state.labels()})
+	c.outputs.runStart(RunInfo{Plan: req.plan.name, Stages: req.plan.Stages(), StartTime: now, Labels: c.state.labels()})
 	c.mu.Unlock()
 	c.startStage(0, now)
 	c.pushWorkers()
-	if q.started != nil {
-		close(q.started)
+	if req.started != nil {
+		close(req.started)
 	}
 }
 

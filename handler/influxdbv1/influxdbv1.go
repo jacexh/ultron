@@ -146,7 +146,7 @@ func (o *Output) OnTimePoint(ctx context.Context, p ultron.TimePoint) error {
 			ratio = float64(a.Failures) / float64(a.Attacks)
 		}
 		fmt.Fprintf(&body, " attacks=%di,failures=%di,skipped=%di,throughput=%s,failure_ratio=%s",
-			a.Attacks, a.Failures, a.Skipped, float(a.Throughput), float(ratio))
+			a.Attacks, a.Failures, a.Skipped, floatText(a.Throughput), floatText(ratio))
 		if a.Attacks > a.Failures {
 			fmt.Fprintf(&body, ",max_ms=%s", millis(a.Max))
 			for _, q := range a.Quantiles {
@@ -187,7 +187,9 @@ var (
 
 func escape(s string, r *strings.Replacer) string { return r.Replace(s) }
 
-func float(v float64) string {
+// floatText is v as a field value; NaN and infinities, which InfluxDB refuses,
+// become 0.
+func floatText(v float64) string {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		v = 0
 	}
@@ -195,5 +197,5 @@ func float(v float64) string {
 }
 
 func millis(d time.Duration) string {
-	return float(float64(d) / float64(time.Millisecond))
+	return floatText(float64(d) / float64(time.Millisecond))
 }
