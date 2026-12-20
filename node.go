@@ -111,7 +111,9 @@ func runWorker(ctx context.Context, mix *Mix, cfg *workerConfig) error {
 	}
 	since := time.Now() // since when the Worker has been without a Controller
 	for {
-		conn, err := cfg.dial(ctx)
+		dctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		conn, err := cfg.dial(dctx)
+		cancel()
 		if err == nil {
 			w := newWorker(mix)
 			w.name, w.beforeDispatch = cfg.name, cfg.beforeDispatch

@@ -585,3 +585,39 @@ func TestMaxVirtualUsersCapEachWorkersShare(t *testing.T) {
 		}
 	})
 }
+
+func TestAOneShotWorkerReturnsOnceItsRunIsOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		_, errc := startWorker(t, cluster, mix, "w0", ultron.WithOneShot())
+
+		report, err := ultron.Run(t.Context(), closedPlan(2, 3*time.Second), cluster.Controller())
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		end := time.Now()
+		if err := <-errc; err != nil {
+			t.Errorf("RunWorker = %v, want nil", err)
+		}
+		if time.Since(end) != 0 || report.Attackers[0].Attacks == 0 {
+			t.Errorf("the Worker returned %v after the Run, with %d Attacks; want at once, after some", time.Since(end), report.Attackers[0].Attacks)
+		}
+	})
+}
+
+func TestAOneShotWorkerGivesUpAfterAMinuteWithoutAController(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		start := time.Now()
+		_, errc := startWorker(t, cluster, mix, "w0", ultron.WithOneShot())
+		err := <-errc
+		if !errors.Is(err, ultron.ErrControllerUnreachable) {
+			t.Fatalf("RunWorker = %v, want ErrControllerUnreachable", err)
+		}
+		if waited := time.Since(start); waited < time.Minute || waited > time.Minute+10*time.Second {
+			t.Errorf("gave up after %v, want about a minute", waited)
+		}
+	})
+}
