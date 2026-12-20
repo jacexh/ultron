@@ -59,6 +59,12 @@ tags)
 	done
 	if [ "${3:-}" = "--create" ]; then
 		"$0" check >/dev/null
+		for dir in $(submodules); do
+			if [ "$(required "$dir")" != "$2" ]; then
+				echo "$dir requires $core $(required "$dir"), not $2: run scripts/release.sh bump $2 first" >&2
+				exit 1
+			fi
+		done
 		for tag in "${tags[@]}"; do
 			git tag -a "$tag" -m "$tag"
 		done
