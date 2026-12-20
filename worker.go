@@ -699,10 +699,14 @@ func (vu *virtualUser) serve() {
 		case j := <-vu.jobs:
 			if j.closed {
 				vu.runClosed()
+				vu.pool.release(vu)
 			} else {
 				vu.runOpen(j.open)
+				// Idle before it no longer counts as busy, so that the
+				// scheduler finds it rather than creating another one.
+				vu.pool.release(vu)
+				vu.pool.openBusy.Add(-1)
 			}
-			vu.pool.release(vu)
 		case <-vu.pool.quit:
 			return
 		case <-vu.pool.ctx.Done():
@@ -816,11 +820,14 @@ func (vu *virtualUser) runClosed() {
 }
 
 func (vu *virtualUser) runOpen(j *openJob) {
-	defer vu.pool.openBusy.Add(-1)
 	defer vu.leave()
 	vu.mu.Lock()
-	ctx := vu.ctx
+	ctx, cancelled := vu.ctx, vu.cancelled
 	vu.mu.Unlock()
+	if cancelled { // before it started
+		vu.endAttack()
+		return
+	}
 	start := time.Now()
 	err := j.entry.attacker.Fire(ctx)
 	end := time.Now()
