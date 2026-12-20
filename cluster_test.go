@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -705,7 +704,14 @@ func TestTimePointsFollowTheTargetLevelAndTheWorkersOnline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(decoded.Workers, report.Workers) {
+		// Times are compared as instants: a decoded time carries another
+		// *time.Location than the original when the zone is UTC.
+		sameWorker := func(a, b ultron.WorkerStatus) bool {
+			joined, left := a.JoinTime.Equal(b.JoinTime), a.LeaveTime.Equal(b.LeaveTime)
+			a.JoinTime, a.LeaveTime, b.JoinTime, b.LeaveTime = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+			return joined && left && a == b
+		}
+		if !slices.EqualFunc(decoded.Workers, report.Workers, sameWorker) {
 			t.Errorf("decoded Workers = %+v, want %+v", decoded.Workers, report.Workers)
 		}
 		left := eventsOf(decoded, ultron.EventWorkerLeft)
