@@ -3,6 +3,7 @@ package ultron
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -19,8 +20,8 @@ type Stage struct {
 	Exit ExitCondition
 }
 
-// LoadModel describes how load is applied. The set is closed: ClosedModel is
-// the only one so far.
+// LoadModel describes how load is applied. The set is closed: it is either a
+// ClosedModel or an OpenModel.
 type LoadModel interface {
 	isLoadModel()
 }
@@ -41,6 +42,53 @@ type ClosedModel struct {
 }
 
 func (ClosedModel) isLoadModel() {}
+
+// OpenModel applies load at an Arrival Rate: Attacks start on a schedule,
+// whether or not the earlier ones have completed, so how fast the system
+// under test responds does not change how much load it gets.
+//
+// Attack n of a Stage (n = 0, 1, 2, ...) is planned for the moment the rate
+// curve, Ramp included, has accumulated n Attacks: the first one starts with
+// the Stage. When no Virtual User is free at that moment and MaxVirtualUsers
+// are busy, or when the Worker is so late that the moment passed by more than
+// the late tolerance (see WithLateTolerance), the Attack is Dropped.
+type OpenModel struct {
+	// ArrivalRate is how many Attacks start per second across the whole Mix
+	// once the Ramp is over. It may be fractional and below 1.
+	ArrivalRate float64
+	// Ramp is how long the rate takes to move linearly from the rate the
+	// previous Stage ended at (0 for the first Stage, or after a Closed
+	// Model Stage) to ArrivalRate. Zero means the Stage starts at
+	// ArrivalRate.
+	Ramp time.Duration
+	// MaxVirtualUsers caps how many Virtual Users can be running Attacks
+	// of the Stage at once. Zero means 10 times ArrivalRate (at least 1),
+	// enough for an average Service Time of 10 seconds; it does not follow
+	// the Ramp. Journeys with long waits hold their Virtual User long and
+	// may need more.
+	MaxVirtualUsers int
+}
+
+func (OpenModel) isLoadModel() {}
+
+// maxVirtualUsers is the cap on busy Virtual Users, the default applied.
+func (m OpenModel) maxVirtualUsers() int {
+	if m.MaxVirtualUsers > 0 {
+		return m.MaxVirtualUsers
+	}
+	return max(int(math.Ceil(10*m.ArrivalRate)), 1)
+}
+
+// rampOf returns the Ramp of a Load Model.
+func rampOf(m LoadModel) time.Duration {
+	switch m := m.(type) {
+	case ClosedModel:
+		return m.Ramp
+	case OpenModel:
+		return m.Ramp
+	}
+	return 0
+}
 
 // ExitCondition ends a Stage: after a duration, after a number of completed
 // Attacks, or whichever comes first when both are set. The zero value never
@@ -135,21 +183,34 @@ func (p *Plan) validate() error {
 		fail := func(format string, args ...any) error {
 			return fmt.Errorf("ultron: stage %d of plan %q: %s", i, p.name, fmt.Sprintf(format, args...))
 		}
-		closed, ok := s.Load.(ClosedModel)
-		if !ok {
+		switch m := s.Load.(type) {
+		case ClosedModel:
+			switch {
+			case m.Concurrency < 0:
+				return fail("Concurrency must not be negative, got %d", m.Concurrency)
+			case m.Concurrency == 0 && s.Exit.duration == 0:
+				return fail("Concurrency 0 can only end after a duration")
+			case m.ThinkTime < 0:
+				return fail("Think Time must not be negative, got %v", m.ThinkTime)
+			}
+		case OpenModel:
+			switch {
+			case m.ArrivalRate < 0 || math.IsNaN(m.ArrivalRate) || math.IsInf(m.ArrivalRate, 0):
+				return fail("Arrival Rate must be a finite, non-negative number, got %v", m.ArrivalRate)
+			case m.ArrivalRate == 0 && s.Exit.duration == 0:
+				return fail("Arrival Rate 0 can only end after a duration")
+			case m.MaxVirtualUsers < 0:
+				return fail("MaxVirtualUsers must not be negative, got %d", m.MaxVirtualUsers)
+			}
+		default:
 			return fail("no Load Model")
 		}
+		ramp := rampOf(s.Load)
 		switch {
-		case closed.Concurrency < 0:
-			return fail("Concurrency must not be negative, got %d", closed.Concurrency)
-		case closed.Concurrency == 0 && s.Exit.duration == 0:
-			return fail("Concurrency 0 can only end after a duration")
-		case closed.Ramp < 0:
-			return fail("Ramp must not be negative, got %v", closed.Ramp)
-		case closed.ThinkTime < 0:
-			return fail("Think Time must not be negative, got %v", closed.ThinkTime)
-		case s.Exit.duration > 0 && closed.Ramp >= s.Exit.duration:
-			return fail("Ramp %v is not shorter than the Stage's duration %v, so the Stage would have no Steady segment", closed.Ramp, s.Exit.duration)
+		case ramp < 0:
+			return fail("Ramp must not be negative, got %v", ramp)
+		case s.Exit.duration > 0 && ramp >= s.Exit.duration:
+			return fail("Ramp %v is not shorter than the Stage's duration %v, so the Stage would have no Steady segment", ramp, s.Exit.duration)
 		case s.Exit.endless() && i != len(p.stages)-1:
 			return fail("no Exit Condition; only the last Stage may run until stopped")
 		}
@@ -215,4 +276,57 @@ func abs(n int) int {
 		return -n
 	}
 	return n
+}
+
+// openPlanned is how many Attacks an Open Model curve from rate `from` to
+// rate `to` (per second) over ramp has planned by t since the Stage started:
+// the area under the curve.
+func openPlanned(from, to float64, ramp, t time.Duration) float64 {
+	if t <= 0 {
+		return 0
+	}
+	if t < ramp {
+		s := t.Seconds()
+		return from*s + (to-from)*s*s/(2*ramp.Seconds())
+	}
+	return (from+to)/2*ramp.Seconds() + to*(t-ramp).Seconds()
+}
+
+// openTime is when Attack n (n = 0, 1, 2, ...) of an Open Model curve is
+// planned: the moment openPlanned reaches n. ok is false if the curve never
+// gets there.
+func openTime(from, to float64, ramp time.Duration, n int64) (at time.Duration, ok bool) {
+	if from <= 0 && to <= 0 {
+		return 0, false
+	}
+	if n <= 0 {
+		return 0, true
+	}
+	x := float64(n)
+	if inRamp := openPlanned(from, to, ramp, ramp); ramp > 0 && x < inRamp {
+		// Solve a·s² + from·s = x with a = (to-from)/(2·ramp), in the form
+		// that stays accurate whatever the sign of a.
+		a := (to - from) / (2 * ramp.Seconds())
+		disc := from*from + 4*a*x
+		s := 2 * x / (from + math.Sqrt(max(disc, 0)))
+		return min(time.Duration(s*float64(time.Second)), ramp), true
+	} else if ramp > 0 {
+		x -= inRamp
+	}
+	if to <= 0 {
+		return 0, false
+	}
+	s := x / to
+	if s*float64(time.Second) > math.MaxInt64/2 {
+		return 0, false
+	}
+	return ramp + time.Duration(math.Round(s*float64(time.Second))), true
+}
+
+// openRate is the rate of an Open Model curve at t since the Stage started.
+func openRate(from, to float64, ramp, t time.Duration) float64 {
+	if t >= ramp {
+		return to
+	}
+	return from + (to-from)*t.Seconds()/ramp.Seconds()
 }

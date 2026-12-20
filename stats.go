@@ -35,6 +35,12 @@ type attackStats struct {
 	categories map[string]uint64             // Failures by category
 	counters   map[string]int64              // custom metrics fed by Count
 	observed   map[string]*ValueDistribution // custom metrics fed by Observe
+	// response is the Response Time of the successful Attacks; nil unless
+	// an Attack of the Open Model was recorded.
+	response *Distribution
+	// cancelled counts the Attacks cancelled before they completed; they
+	// count nowhere else.
+	cancelled uint64
 }
 
 func newAttackStats() *attackStats {
@@ -80,10 +86,20 @@ func (s *attackStats) observedOf(name string) *ValueDistribution {
 	return d
 }
 
+// addResponse records the Response Time of a successful Open Model
+// Attack.
+func (s *attackStats) addResponse(d time.Duration) {
+	if s.response == nil {
+		s.response = newDistribution()
+	}
+	s.response.add(d)
+}
+
 func (s *attackStats) merge(o *attackStats) {
 	s.attacks += o.attacks
 	s.failures += o.failures
 	s.skipped += o.skipped
+	s.cancelled += o.cancelled
 	s.service.merge(o.service)
 	if o.failed != nil {
 		if s.failed == nil {
@@ -100,6 +116,28 @@ func (s *attackStats) merge(o *attackStats) {
 	for name, d := range o.observed {
 		s.observedOf(name).merge(d)
 	}
+	if o.response != nil {
+		if s.response == nil {
+			s.response = newDistribution()
+		}
+		s.response.merge(o.response)
+	}
+}
+
+// withResponse returns a copy of s whose Response Time is r.
+func (s *attackStats) withResponse(r *Distribution) *attackStats {
+	c := *s
+	c.response = r
+	return &c
+}
+
+// primary is the distribution the figures of a time point come from: the
+// Response Time under the Open Model, the Service Time under the Closed one.
+func (s *attackStats) primary() *Distribution {
+	if s.response != nil {
+		return s.response
+	}
+	return s.service
 }
 
 // statsSet is a set of statistics keyed by statKey. It is not safe for
@@ -145,6 +183,34 @@ type statsShard struct {
 	mu       sync.Mutex
 	set      statsSet
 	inflight map[segmentKey]int
+	lag      lagStats
+}
+
+// lagStats aggregates the Start Lag of the Open Model Attacks of a report
+// period.
+type lagStats struct {
+	count uint64
+	sum   time.Duration
+	max   time.Duration
+}
+
+func (l *lagStats) add(d time.Duration) {
+	l.count++
+	l.sum += d
+	l.max = max(l.max, d)
+}
+
+func (l *lagStats) merge(o lagStats) {
+	l.count += o.count
+	l.sum += o.sum
+	l.max = max(l.max, o.max)
+}
+
+func (l lagStats) mean() time.Duration {
+	if l.count == 0 {
+		return 0
+	}
+	return l.sum / time.Duration(l.count)
 }
 
 func newShardedStats() *shardedStats {
@@ -175,18 +241,54 @@ func (sh *statsShard) begin(current *atomic.Pointer[segment]) *segment {
 	return seg
 }
 
+// beginIn marks the start of an Attack in seg.
+func (sh *statsShard) beginIn(seg segmentKey) {
+	sh.mu.Lock()
+	sh.inflight[seg]++
+	sh.mu.Unlock()
+}
+
+// flushOpen adds the closed Open Model Attack to set under segment seg,
+// with its Response Time: the Start Lag plus the Service Time.
+func (sc *attackScope) flushOpen(set statsSet, seg segmentKey, lag time.Duration) {
+	sc.flush(set, seg)
+	if sc.skipped {
+		return
+	}
+	st := set.get(statKey{segment: seg, attacker: sc.attacker})
+	if st.response == nil {
+		st.response = newDistribution()
+	}
+	if !sc.failed {
+		st.addResponse(lag + sc.elapsed)
+	}
+}
+
+// finishOpen records the Result of an Open Model Attack that beginIn
+// started, together with what it recorded into its scope, its Response Time
+// and its Start Lag.
+func (sh *statsShard) finishOpen(seg segmentKey, sc *attackScope, lag time.Duration) {
+	sh.mu.Lock()
+	sc.flushOpen(sh.set, seg, lag)
+	sh.lag.add(lag)
+	sh.inflightDone(seg)
+	sh.mu.Unlock()
+}
+
+// cancel ends an Attack that was started under k and is being cancelled: it
+// counts as cancelled and nowhere else, and is no longer in progress.
+func (sh *statsShard) cancel(k statKey) {
+	sh.mu.Lock()
+	sh.set.get(k).cancelled++
+	sh.inflightDone(k.segment)
+	sh.mu.Unlock()
+}
+
 // finish records the Result of an Attack that begin started, together with
 // what the Attack recorded into its scope.
 func (sh *statsShard) finish(seg segmentKey, sc *attackScope) {
 	sh.mu.Lock()
 	sc.flush(sh.set, seg)
-	sh.inflightDone(seg)
-	sh.mu.Unlock()
-}
-
-// abandon ends an Attack that begin started without recording it.
-func (sh *statsShard) abandon(seg segmentKey) {
-	sh.mu.Lock()
 	sh.inflightDone(seg)
 	sh.mu.Unlock()
 }
@@ -213,14 +315,16 @@ func (s *shardedStats) idle(seg segmentKey) bool {
 
 // drain takes everything recorded since the previous drain, leaving the
 // shards empty.
-func (s *shardedStats) drain() statsSet {
+func (s *shardedStats) drain() (statsSet, lagStats) {
 	out := statsSet{}
+	var lag lagStats
 	for _, sh := range s.shards {
 		sh.mu.Lock()
-		set := sh.set
-		sh.set = statsSet{}
+		set, l := sh.set, sh.lag
+		sh.set, sh.lag = statsSet{}, lagStats{}
 		sh.mu.Unlock()
 		out.merge(set)
+		lag.merge(l)
 	}
-	return out
+	return out, lag
 }

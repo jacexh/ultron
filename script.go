@@ -44,6 +44,12 @@ func Step(ctx context.Context, name string, fn func(ctx context.Context) error) 
 // time it waits counts neither towards the Attack's Service Time nor towards
 // the Steps it is in. Use it rather than time.Sleep for waits that are part
 // of a user journey but not of what is being measured.
+//
+// Sleep follows how the Run stops. When a Stage ends or the load goes down,
+// Sleep runs its course and the Attack completes and counts. When the Run is
+// aborted, or the Attack is cancelled because its segment's finalization
+// wait ran out, Sleep returns at once with an error matching
+// context.Canceled.
 func Sleep(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil

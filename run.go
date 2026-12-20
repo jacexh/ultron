@@ -20,14 +20,26 @@ type config struct {
 
 	stepLimit, categoryLimit, metricLimit int
 	cleanupTimeout                        time.Duration
+	lateTolerance                         time.Duration
+	abortTimeout                          time.Duration
+	finalize                              time.Duration
+	startLagLimit                         time.Duration
+
+	// beforeDispatch, if set, is handed to the Worker (see
+	// worker.beforeDispatch).
+	beforeDispatch func()
 
 	// onController, if set, is handed the Controller before the Run starts.
 	onController func(*controller)
 }
 
 const (
-	defaultReportInterval = time.Second
-	defaultCleanupTimeout = 10 * time.Second
+	defaultReportInterval  = time.Second
+	defaultCleanupTimeout  = 10 * time.Second
+	defaultLateTolerance   = time.Second
+	defaultAbortTimeout    = 10 * time.Second
+	defaultFinalizeTimeout = 30 * time.Second
+	defaultStartLagLimit   = 100 * time.Millisecond
 )
 
 // defaultQuantiles are the quantiles a time point carries unless
@@ -85,6 +97,20 @@ func WithOutputTimeout(d time.Duration) Option {
 	}
 }
 
+// WithLateTolerance sets how late an Open Model Attack may start: when the
+// Worker reaches an Attack's planned moment later than this, for example
+// because the load generator itself is overloaded, the Attack is Dropped
+// instead of started. A later start within the tolerance starts at once and
+// shows as Start Lag. The default is one second. Non-positive values are
+// ignored.
+func WithLateTolerance(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.lateTolerance = d
+		}
+	}
+}
+
 // WithLabels attaches labels to the Run. They appear in the Report and are
 // handed to every Output as they are. It can be given several times; later
 // values win.
@@ -95,6 +121,18 @@ func WithLabels(labels map[string]string) Option {
 		}
 		for k, v := range labels {
 			c.labels[k] = v
+		}
+	}
+}
+
+// WithAbortTimeout sets how long an aborted Run waits for the Fire calls in
+// progress to return after their ctx was cancelled. Those that have not
+// returned by then are given up on with a warning. The default is ten
+// seconds. Non-positive values are ignored.
+func WithAbortTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.abortTimeout = d
 		}
 	}
 }
@@ -110,6 +148,18 @@ func WithStepLimit(n int) Option {
 	}
 }
 
+// WithFinalizeTimeout sets how long the Attacks of a segment may go on once
+// no new Attack can start in it (its Stage or Ramp ended): when the time is
+// up, the ctx of those still in progress is cancelled, and they count as
+// cancelled. The default is 30 seconds. Non-positive values are ignored.
+func WithFinalizeTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.finalize = d
+		}
+	}
+}
+
 // WithFailureCategoryLimit sets how many distinct Failure categories an
 // Attacker may have; the categories beyond it are counted as "(other)",
 // with one warning. The default is 50. Non-positive values are ignored.
@@ -117,6 +167,17 @@ func WithFailureCategoryLimit(n int) Option {
 	return func(c *config) {
 		if n > 0 {
 			c.categoryLimit = n
+		}
+	}
+}
+
+// WithStartLagWarning sets the Start Lag above which a time point raises a
+// warning that the load generator may have become the bottleneck. The
+// default is 100 milliseconds. Non-positive values are ignored.
+func WithStartLagWarning(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.startLagLimit = d
 		}
 	}
 }
@@ -146,7 +207,9 @@ func WithCleanupTimeout(d time.Duration) Option {
 // Run executes plan once and blocks until it ends, then returns the Report.
 // A Plan that cannot be carried out is rejected before any load starts. If
 // ctx ends first, Run aborts the Attacks in progress and returns what was
-// reported so far together with the cause.
+// reported so far together with the cause: the Attacks in progress are
+// cancelled through their ctx, do not count, and the Report gives how many
+// there were.
 //
 // Run never exits the process and reads no command line, environment or
 // configuration file; everything is configured through opts.
@@ -155,6 +218,10 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 		reportInterval: defaultReportInterval,
 		quantiles:      defaultQuantiles,
 		outputTimeout:  defaultOutputTimeout,
+		lateTolerance:  defaultLateTolerance,
+		abortTimeout:   defaultAbortTimeout,
+		finalize:       defaultFinalizeTimeout,
+		startLagLimit:  defaultStartLagLimit,
 		stepLimit:      defaultStepLimit,
 		categoryLimit:  defaultCategoryLimit,
 		metricLimit:    defaultMetricLimit,
@@ -173,21 +240,24 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 		return nil, err
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// The nodes outlive ctx: when it ends, the Controller aborts the Run
+	// through the Worker and waits for its last report.
+	nodes, stopNodes := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopNodes()
 
 	// Local: one Controller and one Worker over the in-process transport.
 	l := newInProcessListener()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	w := newWorker(cfg.mix)
-	wg.Go(func() { _ = w.run(ctx, l.Dial()) })
+	w.beforeDispatch = cfg.beforeDispatch
+	wg.Go(func() { _ = w.run(nodes, l.Dial()) })
 
 	c := &controller{plan: plan, cfg: &cfg}
 	if cfg.onController != nil {
 		cfg.onController(c)
 	}
-	report, err := c.run(ctx, l)
-	cancel()
+	report, err := c.run(ctx, nodes, l)
+	stopNodes()
 	return report, err
 }

@@ -18,7 +18,8 @@ type Report struct {
 	StartTime time.Time
 	// EndTime is when the last Stage's Exit Condition was met, or when the
 	// Run was aborted; zero while the Run is in progress. Attacks in
-	// progress at that moment are still completed and counted.
+	// progress at that moment are still completed and counted, unless the
+	// Run was aborted: then they are cancelled and only counted as such.
 	EndTime time.Time
 	// EndReason says why the Run ended; empty while it is in progress.
 	EndReason EndReason
@@ -118,6 +119,37 @@ type SegmentReport struct {
 	Total TotalReport
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerReport
+	// Dropped counts the Attacks planned but not started; nil under the
+	// Closed Model.
+	Dropped *Dropped
+}
+
+// Dropped counts the Open Model Attacks of a segment that were planned but
+// not started, by reason. They are not Failures and count neither towards
+// Throughput nor towards Failure Ratio. Dropping happens before an Attacker
+// is picked from the Mix, so there is no split by Attacker.
+type Dropped struct {
+	// Planned is how many Attacks were planned in the segment: started
+	// or Dropped.
+	Planned uint64
+	// Total is NoVirtualUser + Late.
+	Total uint64
+	// Ratio is Total / Planned, or 0 when nothing was planned.
+	Ratio float64
+	// NoVirtualUser counts the Attacks Dropped because no Virtual User was
+	// free and the maximum were busy: the system under test is slow.
+	NoVirtualUser uint64
+	// Late counts the Attacks Dropped because the Worker reached their
+	// planned moment too late: the load generator is slow.
+	Late uint64
+}
+
+func droppedOf(c openCounts) *Dropped {
+	d := &Dropped{Planned: c.planned, NoVirtualUser: c.noVirtualUser, Late: c.late, Total: c.noVirtualUser + c.late}
+	if d.Planned > 0 {
+		d.Ratio = float64(d.Total) / float64(d.Planned)
+	}
+	return d
 }
 
 // TotalReport is the row that adds up all Attackers.
@@ -134,6 +166,10 @@ type TotalReport struct {
 	// Skipped is the number of Attacks that returned ErrSkip; they count
 	// nowhere else.
 	Skipped uint64
+	// Cancelled is the number of Attacks cancelled before they completed,
+	// because the Run was aborted or their segment's finalization wait ran
+	// out. They count nowhere else.
+	Cancelled uint64
 }
 
 // AttackerReport is the row of one Attacker.
@@ -158,6 +194,16 @@ type AttackerReport struct {
 	// Failures; nil if there was none. Merge it with ServiceTime for the
 	// distribution of all Attacks.
 	FailureServiceTime *Distribution
+	// ResponseTime is the distribution of the Response Time of the
+	// successful Attacks, measured from their planned moment; the main
+	// figure under the Open Model. It is nil under the Closed Model, where
+	// it equals ServiceTime; in a row adding up Stages of both models, the
+	// Closed Model Attacks contribute their Service Time.
+	ResponseTime *Distribution
+	// Cancelled is the number of Attacks cancelled before they completed,
+	// because the Run was aborted or their segment's finalization wait ran
+	// out. They count nowhere else.
+	Cancelled uint64
 	// FailureCategories counts the Failures by category, most frequent
 	// first.
 	FailureCategories []FailureCategory
@@ -236,6 +282,16 @@ type TimePoint struct {
 	Workers int
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerPoint
+	// StartLag is the Start Lag of the Open Model Attacks that started
+	// during the period; zero when none did.
+	StartLag StartLag
+}
+
+// StartLag summarizes how much later than planned Open Model Attacks
+// started.
+type StartLag struct {
+	Max  time.Duration
+	Mean time.Duration
 }
 
 // AttackerPoint is the row of one Attacker in a TimePoint.
@@ -245,10 +301,11 @@ type AttackerPoint struct {
 	Failures uint64
 	// Throughput is Attacks per second over the period.
 	Throughput float64
-	// Quantiles of the Service Time of the successful Attacks, one per
-	// configured quantile (see WithQuantiles).
+	// Quantiles of the duration of the successful Attacks, one per
+	// configured quantile (see WithQuantiles): the Response Time under the
+	// Open Model, the Service Time under the Closed one.
 	Quantiles []QuantileValue
-	// Max is the longest Service Time of the successful Attacks.
+	// Max is the longest of those durations.
 	Max time.Duration
 	// Skipped is the number of Attacks that returned ErrSkip.
 	Skipped uint64
@@ -314,10 +371,14 @@ func rowOf(name string, st *attackStats, steps map[string]*attackStats, seconds 
 		Attacks:     st.attacks,
 		Failures:    st.failures,
 		Skipped:     st.skipped,
+		Cancelled:   st.cancelled,
 		ServiceTime: st.service.clone(),
 	}
 	if st.failed != nil {
 		row.FailureServiceTime = st.failed.clone()
+	}
+	if st.response != nil {
+		row.ResponseTime = st.response.clone()
 	}
 	if st.attacks > 0 {
 		row.FailureRatio = float64(st.failures) / float64(st.attacks)
@@ -401,6 +462,7 @@ func totalOf(rows []AttackerReport, seconds float64) TotalReport {
 	for _, r := range rows {
 		t.Attacks += r.Attacks
 		t.Failures += r.Failures
+		t.Cancelled += r.Cancelled
 		t.Skipped += r.Skipped
 	}
 	if t.Attacks > 0 {
