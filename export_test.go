@@ -83,3 +83,16 @@ func (c *Cluster) Disconnect(name string) {
 func WithProtocolVersion(v int) WorkerOption {
 	return func(c *workerConfig) { c.protocolVersion = v }
 }
+
+// Routes lists the operations of the Controller's HTTP interface as
+// "METHOD /path", the Web interface aside.
+func (c *Controller) Routes() []string {
+	var out []string
+	for _, r := range c.routes() {
+		out = append(out, r.method+" "+r.path)
+	}
+	return out
+}
+
+// PushNames lists the names of the events of the Controller's stream.
+func PushNames() []string { return append([]string(nil), pushNames...) }

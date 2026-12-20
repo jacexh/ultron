@@ -1,0 +1,1789 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ultron Controller",
+    "version": "1",
+    "description": "The REST interface of a resident ultron Controller (ultron.NewController), the data source of the Web interface and of automation. Objects that mirror a type of the Go library (Report and all it contains, Plan, ThresholdSpec, Worker) use the Go field names; the envelopes of this interface use lowerCamelCase. Durations are integer nanoseconds; times are RFC 3339. Every GET outside /api/ and /metrics serves the Web interface. There is no authentication."
+  },
+  "paths": {
+    "/api/v1/run": {
+      "get": {
+        "operationId": "getRun",
+        "summary": "The full state of the latest Run",
+        "description": "The state (idle, running, finished), the Plan and the Report as of now. Load it once, then follow /api/v1/events.",
+        "responses": {
+          "200": {
+            "description": "The state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunState"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "startRun",
+        "summary": "Submit a Plan and start a Run",
+        "description": "Starts a Run of the Plan and answers once it started, which may take until the expected Workers are online (at most the Worker wait timeout). Only one Run at a time; once it is over another may be submitted. Thresholds can only use the built-in kinds.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Submission"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The Run started; its state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request or the Plan is invalid; error says why, naming the Stage or Threshold.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A Run is already in progress or waiting for its Workers, or it was stopped before it started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too few Workers online, the expected Workers did not connect in time, or the Controller is not serving.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/run/stop": {
+      "post": {
+        "operationId": "stopRun",
+        "summary": "Stop the Run in progress",
+        "description": "Aborts the Run in progress (or refuses the one waiting for its Workers): the Attacks in progress are cancelled, and the Run ends with EndReason aborted once the Workers reported. Follow the events for its end.",
+        "responses": {
+          "202": {
+            "description": "The Run is stopping; its state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunState"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No Run is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "events",
+        "summary": "Stream of changes (Server-Sent Events)",
+        "description": "A text/event-stream. It starts with a state event and a workers event as of the subscription, then pushes every change in the order it happens, without gaps. Event names and their data (JSON, one line): state (RunState; on a Run's start, every Stage's start and its end), timepoint (TimePoint; every report period), event (Event; warnings, Workers joining and leaving, rebalancing), segment (SegmentFinalized; a segment's figures are final), workers (Workers; when Workers connect or leave and every report period). The server also sends comments as keep-alives. A client that falls too far behind is disconnected; on reconnecting it gets the state anew.",
+        "x-events": {
+          "state": {
+            "$ref": "#/components/schemas/RunState"
+          },
+          "timepoint": {
+            "$ref": "#/components/schemas/TimePoint"
+          },
+          "event": {
+            "$ref": "#/components/schemas/Event"
+          },
+          "segment": {
+            "$ref": "#/components/schemas/SegmentFinalized"
+          },
+          "workers": {
+            "$ref": "#/components/schemas/Workers"
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stream.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/report": {
+      "get": {
+        "operationId": "getReport",
+        "summary": "Download the Report",
+        "description": "The Report of the latest Run (as of now while it is in progress) in the format of the JSON file output, as an attachment.",
+        "responses": {
+          "200": {
+            "description": "The Report.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportDocument"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Run yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/defaults": {
+      "get": {
+        "operationId": "getDefaults",
+        "summary": "The default Plan and the Mix",
+        "responses": {
+          "200": {
+            "description": "The defaults.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Defaults"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workers": {
+      "get": {
+        "operationId": "getWorkers",
+        "summary": "The Workers",
+        "responses": {
+          "200": {
+            "description": "The Workers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workers"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPI",
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "metrics",
+        "summary": "Prometheus metrics",
+        "description": "The metrics of the Runs in the Prometheus text exposition format (see PrometheusOutput).",
+        "responses": {
+          "200": {
+            "description": "The metrics.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Controller is not serving (Serve was not called or returned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "description": "An error response.",
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "What went wrong, for a person to read."
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "RunState": {
+        "type": "object",
+        "description": "The state of the Controller's latest Run.",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "running",
+              "finished"
+            ],
+            "description": "idle: no Run yet; running: a Run is in progress (including while it stops); finished: the latest Run is over and report is final."
+          },
+          "time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The Controller's clock when the document was made: the current time on the load curve."
+          },
+          "plan": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Plan"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Plan of the Run; null when idle."
+          },
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Report"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Report of the Run as of time, the same structure as the final Report; null when idle."
+          }
+        },
+        "required": [
+          "state",
+          "time",
+          "plan",
+          "report"
+        ]
+      },
+      "Submission": {
+        "type": "object",
+        "description": "A Plan to run.",
+        "properties": {
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          },
+          "expectedWorkers": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "When positive, how many Workers the Run waits for before it starts, instead of the Controller's setting (see Defaults.expectedWorkers). It waits at most the Controller's Worker wait timeout."
+          }
+        },
+        "required": [
+          "plan"
+        ]
+      },
+      "Defaults": {
+        "type": "object",
+        "description": "What a new Run starts from.",
+        "properties": {
+          "plan": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Plan"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The default Plan defined in the program; null if there is none. It may contain custom Thresholds (Kind custom), which cannot be submitted."
+          },
+          "mix": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MixEntry"
+            },
+            "description": "The Mix of the Runs, in order: the Controller's, else that of the Workers online; empty while there is neither. It cannot be changed over REST."
+          },
+          "expectedWorkers": {
+            "type": "integer",
+            "description": "How many Workers a Run waits for by default; 0 means the minimum number of Workers."
+          }
+        },
+        "required": [
+          "plan",
+          "mix",
+          "expectedWorkers"
+        ]
+      },
+      "MixEntry": {
+        "type": "object",
+        "description": "An Attacker of the Mix and its weight.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Weight": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "Name",
+          "Weight"
+        ]
+      },
+      "Workers": {
+        "type": "object",
+        "description": "The Workers online, and those that left the latest Run.",
+        "properties": {
+          "online": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Worker"
+            },
+            "description": "The Workers online, by index."
+          },
+          "left": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Worker"
+            },
+            "description": "The Workers that left the latest Run (Status left), in the order they joined it."
+          }
+        },
+        "required": [
+          "online",
+          "left"
+        ]
+      },
+      "Worker": {
+        "type": "object",
+        "description": "A Worker.",
+        "properties": {
+          "Index": {
+            "type": "integer",
+            "description": "Identifies the Worker; a Worker that reconnects gets a new index."
+          },
+          "Name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "Version": {
+            "type": "string",
+            "description": "The ultron version the Worker runs."
+          },
+          "JoinTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it joined the Run in progress or that it left; for a ready Worker, when it connected. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "LeaveTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it left the Run. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "VirtualUsers": {
+            "type": "integer",
+            "description": "Virtual Users busy with the load as of its latest report; 0 unless running."
+          },
+          "StartLag": {
+            "type": "integer",
+            "description": "Nanoseconds. The longest Start Lag of its latest report; 0 unless running."
+          },
+          "Status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "running",
+              "left"
+            ],
+            "description": "ready: online, not in a Run; running: online, in the Run in progress; left: left the latest Run."
+          },
+          "LeaveReason": {
+            "type": "string",
+            "description": "How a Worker that left did, for example \"disconnected\"; empty otherwise."
+          }
+        },
+        "required": [
+          "Index",
+          "Name",
+          "Version",
+          "JoinTime",
+          "LeaveTime",
+          "VirtualUsers",
+          "StartLag",
+          "Status",
+          "LeaveReason"
+        ]
+      },
+      "SegmentFinalized": {
+        "type": "object",
+        "description": "A segment whose figures are final, with the verdicts of its Stage.",
+        "properties": {
+          "Segment": {
+            "$ref": "#/components/schemas/SegmentReport"
+          },
+          "Thresholds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ThresholdResult"
+            },
+            "description": "The verdicts of the Stage's Thresholds as of the finalization; judged once the Steady segment is final, undecided before."
+          }
+        },
+        "required": [
+          "Segment",
+          "Thresholds"
+        ]
+      },
+      "Plan": {
+        "type": "object",
+        "description": "A Plan: ordered Stages and Thresholds. In a submission the server also accepts omitted fields as zero values; unknown fields are refused.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "AttackTimeout": {
+            "type": "integer",
+            "description": "Nanoseconds. Bound on every Attack; 0 means none."
+          },
+          "Thresholds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ThresholdSpec"
+            },
+            "description": "Thresholds every Stage's Steady segment must meet."
+          },
+          "Stages": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Stage"
+            },
+            "description": "The Stages, in order; at least one. Only the last may have no Exit Condition, and then runs until stopped."
+          }
+        },
+        "required": [
+          "Name",
+          "AttackTimeout",
+          "Thresholds",
+          "Stages"
+        ]
+      },
+      "Stage": {
+        "type": "object",
+        "description": "A Stage of a Plan.",
+        "properties": {
+          "Load": {
+            "$ref": "#/components/schemas/LoadModel"
+          },
+          "Exit": {
+            "$ref": "#/components/schemas/ExitCondition"
+          },
+          "Thresholds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ThresholdSpec"
+            },
+            "description": "Thresholds of this Stage only."
+          }
+        },
+        "required": [
+          "Load",
+          "Exit",
+          "Thresholds"
+        ]
+      },
+      "LoadModel": {
+        "description": "A Load Model; Model tells which.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ClosedModel"
+          },
+          {
+            "$ref": "#/components/schemas/OpenModel"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "Model"
+        }
+      },
+      "ClosedModel": {
+        "type": "object",
+        "description": "Closed Model: a number of concurrent Virtual Users.",
+        "properties": {
+          "Model": {
+            "type": "string",
+            "enum": [
+              "closed"
+            ]
+          },
+          "Concurrency": {
+            "type": "integer",
+            "description": "Virtual Users across the whole Mix once the Ramp is over."
+          },
+          "Ramp": {
+            "type": "integer",
+            "description": "Nanoseconds. How long the load takes to move linearly from the previous Stage's level; 0 for none."
+          },
+          "ThinkTime": {
+            "type": "integer",
+            "description": "Nanoseconds. Wait between two Attacks of a Virtual User."
+          }
+        },
+        "required": [
+          "Model",
+          "Concurrency",
+          "Ramp",
+          "ThinkTime"
+        ]
+      },
+      "OpenModel": {
+        "type": "object",
+        "description": "Open Model: an Arrival Rate.",
+        "properties": {
+          "Model": {
+            "type": "string",
+            "enum": [
+              "open"
+            ]
+          },
+          "ArrivalRate": {
+            "type": "number",
+            "description": "Attacks started per second across the whole Mix once the Ramp is over."
+          },
+          "Ramp": {
+            "type": "integer",
+            "description": "Nanoseconds. How long the rate takes to move linearly from the previous Stage's rate; 0 for none."
+          },
+          "MaxVirtualUsers": {
+            "type": "integer",
+            "description": "Cap on busy Virtual Users; 0 means 10 times the Arrival Rate."
+          }
+        },
+        "required": [
+          "Model",
+          "ArrivalRate",
+          "Ramp",
+          "MaxVirtualUsers"
+        ]
+      },
+      "ExitCondition": {
+        "type": "object",
+        "description": "Ends a Stage after a duration (Ramp included), after a number of completed Attacks, or whichever comes first; both 0 means never.",
+        "properties": {
+          "Duration": {
+            "type": "integer",
+            "description": "Nanoseconds. 0 means not set."
+          },
+          "Attacks": {
+            "type": "integer",
+            "description": "0 means not set."
+          }
+        },
+        "required": [
+          "Duration",
+          "Attacks"
+        ]
+      },
+      "ThresholdSpec": {
+        "type": "object",
+        "description": "A Threshold. Only the built-in kinds can be submitted; custom ones exist in Go code only.",
+        "properties": {
+          "Attacker": {
+            "type": "string",
+            "description": "The Attacker whose row is checked; empty means all together."
+          },
+          "Kind": {
+            "type": "string",
+            "enum": [
+              "quantile",
+              "failure_ratio",
+              "throughput",
+              "dropped_ratio",
+              "no_warnings",
+              "custom"
+            ]
+          },
+          "Quantile": {
+            "type": "number",
+            "description": "The quantile checked by quantile, in (0, 1]."
+          },
+          "Duration": {
+            "type": "integer",
+            "description": "Nanoseconds. The limit of quantile: at most this."
+          },
+          "Value": {
+            "type": "number",
+            "description": "The limit of failure_ratio and dropped_ratio (at most, a ratio in [0, 1]) and of throughput (at least, Attacks per second)."
+          },
+          "Name": {
+            "type": "string",
+            "description": "Names a custom Threshold."
+          },
+          "AbortOnFail": {
+            "type": "boolean",
+            "description": "Abort the Run as soon as the Threshold is not met."
+          }
+        },
+        "required": [
+          "Attacker",
+          "Kind",
+          "Quantile",
+          "Duration",
+          "Value",
+          "Name",
+          "AbortOnFail"
+        ]
+      },
+      "ThresholdResult": {
+        "type": "object",
+        "description": "The verdict of one Threshold on one Stage.",
+        "properties": {
+          "Threshold": {
+            "type": "string",
+            "description": "Names the Threshold, for example \"login p99 <= 200ms\"."
+          },
+          "Spec": {
+            "$ref": "#/components/schemas/ThresholdSpec"
+          },
+          "Verdict": {
+            "$ref": "#/components/schemas/Verdict"
+          },
+          "Observed": {
+            "type": "string",
+            "description": "The value checked, for example \"212ms\"; empty when undecided."
+          }
+        },
+        "required": [
+          "Threshold",
+          "Spec",
+          "Verdict",
+          "Observed"
+        ]
+      },
+      "Verdict": {
+        "type": "string",
+        "enum": [
+          "passed",
+          "failed",
+          "undecided"
+        ]
+      },
+      "ReportDocument": {
+        "type": "object",
+        "description": "A Report in the versioned format of the JSON file output.",
+        "properties": {
+          "formatVersion": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "report": {
+            "$ref": "#/components/schemas/Report"
+          }
+        },
+        "required": [
+          "formatVersion",
+          "report"
+        ]
+      },
+      "Report": {
+        "type": "object",
+        "description": "The aggregated result of a Run. Taken while the Run is in progress it has the same structure; its open segments are not Final yet.",
+        "properties": {
+          "Plan": {
+            "type": "string",
+            "description": "The name of the Plan."
+          },
+          "Labels": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The labels of the Run."
+          },
+          "StartTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the load started. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "EndTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the Run ended. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "EndReason": {
+            "type": "string",
+            "enum": [
+              "",
+              "completed",
+              "aborted",
+              "too few workers",
+              "threshold failed"
+            ],
+            "description": "Why the Run ended; empty while it is in progress."
+          },
+          "EndDetail": {
+            "type": "string",
+            "description": "More about EndReason, for example which Threshold aborted the Run."
+          },
+          "Verdict": {
+            "$ref": "#/components/schemas/Verdict"
+          },
+          "Workers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/WorkerStatus"
+            },
+            "description": "The Workers that took part, in the order they joined, including those that left."
+          },
+          "Events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            },
+            "description": "The events of the Run in order; segment finalizations are not among them."
+          },
+          "Total": {
+            "$ref": "#/components/schemas/TotalReport"
+          },
+          "Attackers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AttackerReport"
+            },
+            "description": "One row per Attacker, in Mix order, adding up every Stage."
+          },
+          "Stages": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/StageReport"
+            },
+            "description": "One entry per Stage of the Plan, including those that have not started."
+          },
+          "TimeSeries": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/TimePoint"
+            },
+            "description": "One point per report period."
+          }
+        },
+        "required": [
+          "Plan",
+          "Labels",
+          "StartTime",
+          "EndTime",
+          "EndReason",
+          "EndDetail",
+          "Verdict",
+          "Workers",
+          "Events",
+          "Total",
+          "Attackers",
+          "Stages",
+          "TimeSeries"
+        ]
+      },
+      "WorkerStatus": {
+        "type": "object",
+        "description": "A Worker that took part in a Run.",
+        "properties": {
+          "Index": {
+            "type": "integer"
+          },
+          "Name": {
+            "type": "string"
+          },
+          "Version": {
+            "type": "string"
+          },
+          "JoinTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it joined the Run. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "LeaveTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it left the Run. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "VirtualUsers": {
+            "type": "integer",
+            "description": "Virtual Users busy as of its latest report."
+          },
+          "StartLag": {
+            "type": "integer",
+            "description": "Nanoseconds. The longest Start Lag of its latest report."
+          }
+        },
+        "required": [
+          "Index",
+          "Name",
+          "Version",
+          "JoinTime",
+          "LeaveTime",
+          "VirtualUsers",
+          "StartLag"
+        ]
+      },
+      "Event": {
+        "type": "object",
+        "description": "Something that happened during a Run.",
+        "properties": {
+          "Kind": {
+            "type": "string",
+            "enum": [
+              "warning",
+              "segment finalized",
+              "worker joined",
+              "worker left",
+              "rebalanced"
+            ]
+          },
+          "Time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "Message": {
+            "type": "string"
+          },
+          "Segment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SegmentReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set for segment finalized."
+          },
+          "Worker": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkerStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set for worker joined and worker left."
+          }
+        },
+        "required": [
+          "Kind",
+          "Time",
+          "Message",
+          "Segment",
+          "Worker"
+        ]
+      },
+      "TotalReport": {
+        "type": "object",
+        "description": "The row that adds up all Attackers.",
+        "properties": {
+          "Attacks": {
+            "type": "integer"
+          },
+          "Failures": {
+            "type": "integer"
+          },
+          "FailureRatio": {
+            "type": "number"
+          },
+          "Throughput": {
+            "type": "number",
+            "description": "Completed Attacks per second."
+          },
+          "Skipped": {
+            "type": "integer"
+          },
+          "Cancelled": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "Attacks",
+          "Failures",
+          "FailureRatio",
+          "Throughput",
+          "Skipped",
+          "Cancelled"
+        ]
+      },
+      "AttackerReport": {
+        "type": "object",
+        "description": "The row of one Attacker.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Attacks": {
+            "type": "integer"
+          },
+          "Failures": {
+            "type": "integer"
+          },
+          "FailureRatio": {
+            "type": "number"
+          },
+          "Throughput": {
+            "type": "number"
+          },
+          "Skipped": {
+            "type": "integer"
+          },
+          "ServiceTime": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Distribution"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Service Time of the successful Attacks."
+          },
+          "FailureServiceTime": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Distribution"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Service Time of the Failures; null if none."
+          },
+          "ResponseTime": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Distribution"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Response Time of the successful Attacks; null under the Closed Model."
+          },
+          "Cancelled": {
+            "type": "integer"
+          },
+          "FailureCategories": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FailureCategory"
+            }
+          },
+          "Steps": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/StepReport"
+            }
+          },
+          "Metrics": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/MetricReport"
+            }
+          }
+        },
+        "required": [
+          "Name",
+          "Attacks",
+          "Failures",
+          "FailureRatio",
+          "Throughput",
+          "Skipped",
+          "ServiceTime",
+          "FailureServiceTime",
+          "ResponseTime",
+          "Cancelled",
+          "FailureCategories",
+          "Steps",
+          "Metrics"
+        ]
+      },
+      "StepReport": {
+        "type": "object",
+        "description": "The row of one Step under its Attacker.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Count": {
+            "type": "integer"
+          },
+          "Failures": {
+            "type": "integer"
+          },
+          "ServiceTime": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Distribution"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "FailureServiceTime": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Distribution"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "Name",
+          "Count",
+          "Failures",
+          "ServiceTime",
+          "FailureServiceTime"
+        ]
+      },
+      "FailureCategory": {
+        "type": "object",
+        "description": "Failures in one category.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Count": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "Name",
+          "Count"
+        ]
+      },
+      "MetricReport": {
+        "type": "object",
+        "description": "A custom metric of an Attacker.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Kind": {
+            "$ref": "#/components/schemas/MetricKind"
+          },
+          "Total": {
+            "type": "integer",
+            "description": "The sum of a counter."
+          },
+          "Rate": {
+            "type": "number",
+            "description": "Total per second."
+          },
+          "Values": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ValueDistribution"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The distribution of an observed metric; null for a counter."
+          }
+        },
+        "required": [
+          "Name",
+          "Kind",
+          "Total",
+          "Rate",
+          "Values"
+        ]
+      },
+      "MetricKind": {
+        "type": "string",
+        "enum": [
+          "count",
+          "observe"
+        ]
+      },
+      "Distribution": {
+        "type": "object",
+        "description": "A distribution of durations.",
+        "properties": {
+          "Count": {
+            "type": "integer"
+          },
+          "Sum": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          },
+          "Min": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          },
+          "Max": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          },
+          "Mean": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          },
+          "Quantiles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/QuantileValue"
+            }
+          },
+          "Sketch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "contentEncoding": "base64",
+            "description": "The whole distribution, DDSketch binary encoding."
+          }
+        },
+        "required": [
+          "Count",
+          "Sum",
+          "Min",
+          "Max",
+          "Mean",
+          "Quantiles",
+          "Sketch"
+        ]
+      },
+      "ValueDistribution": {
+        "type": "object",
+        "description": "A distribution of the values of a custom metric.",
+        "properties": {
+          "Count": {
+            "type": "integer"
+          },
+          "Sum": {
+            "type": "number"
+          },
+          "Min": {
+            "type": "number"
+          },
+          "Max": {
+            "type": "number"
+          },
+          "Mean": {
+            "type": "number"
+          },
+          "Quantiles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ValueQuantile"
+            }
+          },
+          "Sketch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "contentEncoding": "base64"
+          }
+        },
+        "required": [
+          "Count",
+          "Sum",
+          "Min",
+          "Max",
+          "Mean",
+          "Quantiles",
+          "Sketch"
+        ]
+      },
+      "QuantileValue": {
+        "type": "object",
+        "description": "A quantile of durations; p99 is Quantile 0.99.",
+        "properties": {
+          "Quantile": {
+            "type": "number"
+          },
+          "Value": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          }
+        },
+        "required": [
+          "Quantile",
+          "Value"
+        ]
+      },
+      "ValueQuantile": {
+        "type": "object",
+        "description": "A quantile of values.",
+        "properties": {
+          "Quantile": {
+            "type": "number"
+          },
+          "Value": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "Quantile",
+          "Value"
+        ]
+      },
+      "StageReport": {
+        "type": "object",
+        "description": "The part of a Report about one Stage.",
+        "properties": {
+          "Load": {
+            "$ref": "#/components/schemas/LoadModel"
+          },
+          "Exit": {
+            "$ref": "#/components/schemas/ExitCondition"
+          },
+          "StartTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the Stage started. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "EndTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When its Exit Condition was met. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "Attacks": {
+            "type": "integer",
+            "description": "Completed Attacks started in the Stage."
+          },
+          "Ramp": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SegmentReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Ramp segment; null without Ramp or before the Stage started."
+          },
+          "Steady": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SegmentReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Steady segment, where the main figures come from; null until it starts."
+          },
+          "Thresholds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ThresholdResult"
+            },
+            "description": "The verdict of every Threshold of the Stage, the Plan's first; undecided until the Steady segment is final."
+          }
+        },
+        "required": [
+          "Load",
+          "Exit",
+          "StartTime",
+          "EndTime",
+          "Attacks",
+          "Ramp",
+          "Steady",
+          "Thresholds"
+        ]
+      },
+      "SegmentReport": {
+        "type": "object",
+        "description": "The Attacks started in one segment of a Stage.",
+        "properties": {
+          "Stage": {
+            "type": "integer",
+            "description": "The index of the Stage."
+          },
+          "Phase": {
+            "type": "string",
+            "enum": [
+              "ramp",
+              "steady"
+            ]
+          },
+          "StartTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "EndTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Not set while the segment is open. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "Final": {
+            "type": "boolean",
+            "description": "Its figures will not change."
+          },
+          "MissingWorkers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer"
+            },
+            "description": "Workers that had not finished the segment when it was finalized."
+          },
+          "Total": {
+            "$ref": "#/components/schemas/TotalReport"
+          },
+          "Attackers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AttackerReport"
+            }
+          },
+          "Dropped": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Dropped"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Open Model only."
+          }
+        },
+        "required": [
+          "Stage",
+          "Phase",
+          "StartTime",
+          "EndTime",
+          "Final",
+          "MissingWorkers",
+          "Total",
+          "Attackers",
+          "Dropped"
+        ]
+      },
+      "Dropped": {
+        "type": "object",
+        "description": "Open Model Attacks planned but not started.",
+        "properties": {
+          "Planned": {
+            "type": "integer"
+          },
+          "Total": {
+            "type": "integer"
+          },
+          "Ratio": {
+            "type": "number"
+          },
+          "NoVirtualUser": {
+            "type": "integer"
+          },
+          "Late": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "Planned",
+          "Total",
+          "Ratio",
+          "NoVirtualUser",
+          "Late"
+        ]
+      },
+      "TimePoint": {
+        "type": "object",
+        "description": "The figures of one report period.",
+        "properties": {
+          "Time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the point was cut: the end of the period. The zero time, 0001-01-01T00:00:00Z, means not set."
+          },
+          "Interval": {
+            "type": "integer",
+            "description": "Nanoseconds. The length of the period."
+          },
+          "Stage": {
+            "type": "integer",
+            "description": "The Stage running when the point was cut."
+          },
+          "Workers": {
+            "type": "integer",
+            "description": "Workers online."
+          },
+          "Level": {
+            "type": "number",
+            "description": "The target level of the Stage along its Ramp: a Concurrency or an Arrival Rate."
+          },
+          "Attackers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AttackerPoint"
+            }
+          },
+          "StartLag": {
+            "$ref": "#/components/schemas/StartLag"
+          }
+        },
+        "required": [
+          "Time",
+          "Interval",
+          "Stage",
+          "Workers",
+          "Level",
+          "Attackers",
+          "StartLag"
+        ]
+      },
+      "StartLag": {
+        "type": "object",
+        "description": "How much later than planned Open Model Attacks started.",
+        "properties": {
+          "Max": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          },
+          "Mean": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          }
+        },
+        "required": [
+          "Max",
+          "Mean"
+        ]
+      },
+      "AttackerPoint": {
+        "type": "object",
+        "description": "The row of one Attacker in a time point.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Attacks": {
+            "type": "integer"
+          },
+          "Failures": {
+            "type": "integer"
+          },
+          "Throughput": {
+            "type": "number"
+          },
+          "Quantiles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/QuantileValue"
+            },
+            "description": "Of the successful Attacks: Response Time under the Open Model, Service Time under the Closed one."
+          },
+          "Max": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          },
+          "Skipped": {
+            "type": "integer"
+          },
+          "Steps": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/StepPoint"
+            }
+          },
+          "Metrics": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/MetricPoint"
+            }
+          }
+        },
+        "required": [
+          "Name",
+          "Attacks",
+          "Failures",
+          "Throughput",
+          "Quantiles",
+          "Max",
+          "Skipped",
+          "Steps",
+          "Metrics"
+        ]
+      },
+      "StepPoint": {
+        "type": "object",
+        "description": "The row of one Step in a time point.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Count": {
+            "type": "integer"
+          },
+          "Failures": {
+            "type": "integer"
+          },
+          "Quantiles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/QuantileValue"
+            }
+          },
+          "Max": {
+            "type": "integer",
+            "description": "Nanoseconds."
+          }
+        },
+        "required": [
+          "Name",
+          "Count",
+          "Failures",
+          "Quantiles",
+          "Max"
+        ]
+      },
+      "MetricPoint": {
+        "type": "object",
+        "description": "A custom metric in a time point.",
+        "properties": {
+          "Name": {
+            "type": "string"
+          },
+          "Kind": {
+            "$ref": "#/components/schemas/MetricKind"
+          },
+          "Total": {
+            "type": "integer"
+          },
+          "Rate": {
+            "type": "number"
+          },
+          "Count": {
+            "type": "integer"
+          },
+          "Quantiles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ValueQuantile"
+            }
+          },
+          "Max": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "Name",
+          "Kind",
+          "Total",
+          "Rate",
+          "Count",
+          "Quantiles",
+          "Max"
+        ]
+      }
+    }
+  }
+}
