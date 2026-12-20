@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/jacexh/ultron/example/v3/scenario"
+	"github.com/jacexh/ultron/example/v3/loadtest"
 	"github.com/jacexh/ultron/v3"
 )
 
@@ -28,7 +28,7 @@ func main() {
 	if *oneShot {
 		opts = append(opts, ultron.WithOneShot())
 	}
-	if err := ultron.RunWorker(ctx, scenario.Mix(*target), opts...); err != nil && ctx.Err() == nil {
+	if err := ultron.RunWorker(ctx, loadtest.Mix(*target), opts...); err != nil && ctx.Err() == nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

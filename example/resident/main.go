@@ -14,7 +14,7 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/jacexh/ultron/example/v3/scenario"
+	"github.com/jacexh/ultron/example/v3/loadtest"
 	"github.com/jacexh/ultron/v3"
 )
 
@@ -27,7 +27,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	opts := []ultron.Option{ultron.WithMix(scenario.Mix(*target))}
+	opts := []ultron.Option{ultron.WithMix(loadtest.Mix(*target))}
 	if *listen != "" {
 		lis, err := net.Listen("tcp", *listen)
 		if err != nil {
@@ -37,7 +37,7 @@ func main() {
 		opts = append(opts, ultron.WithListener(lis))
 	}
 	// The Plan is the default of the submission form.
-	ctl, err := ultron.NewController(scenario.Plan(), opts...)
+	ctl, err := ultron.NewController(loadtest.Plan(), opts...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)

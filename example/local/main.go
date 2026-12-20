@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/jacexh/ultron/example/v3/scenario"
+	"github.com/jacexh/ultron/example/v3/loadtest"
 	"github.com/jacexh/ultron/v3"
 )
 
@@ -22,8 +22,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	report, err := ultron.Run(ctx, scenario.Plan(),
-		ultron.WithMix(scenario.Mix(*target)),
+	report, err := ultron.Run(ctx, loadtest.Plan(),
+		ultron.WithMix(loadtest.Mix(*target)),
 		ultron.WithOutput(ultron.NewConsoleOutput(os.Stdout)),
 		ultron.WithOutput(ultron.NewJSONFileOutput("report.json")),
 	)

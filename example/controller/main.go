@@ -11,7 +11,7 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/jacexh/ultron/example/v3/scenario"
+	"github.com/jacexh/ultron/example/v3/loadtest"
 	"github.com/jacexh/ultron/v3"
 )
 
@@ -31,9 +31,9 @@ func main() {
 
 	// The Controller's Mix is the reference: Workers with another Mix are
 	// rejected. The target address only matters on the Workers.
-	report, err := ultron.Run(ctx, scenario.Plan(),
+	report, err := ultron.Run(ctx, loadtest.Plan(),
 		ultron.WithListener(lis),
-		ultron.WithMix(scenario.Mix("")),
+		ultron.WithMix(loadtest.Mix("")),
 		ultron.WithExpectedWorkers(*workers),
 		ultron.WithMinWorkers(1),
 		ultron.WithOutput(ultron.NewConsoleOutput(os.Stdout)),

@@ -111,7 +111,7 @@ os.Exit(ultron.ExitCode(report, err))
 |---|---|
 | `LocalRunner`, `NewLocalRunner()`, `Launch()`, `Assign(task)`, `StartPlan(plan)` | `ultron.Run(ctx, plan, ultron.WithMix(mix))`: blocks until the Run is over and returns the Report. Local runs a Controller and a Worker in-process, the same way as distributed |
 | `StopPlan()` | cancel `ctx`: the Run is aborted |
-| `MasterRunner`, `NewMasterRunner()`, `Launch(grpcServerOptions...)`, `StartPlan`, `StopPlan` | Controller, one-shot: `ultron.Run(ctx, plan, ultron.WithListener(lis), ultron.WithServerOptions(...))`, with `WithExpectedWorkers`, `WithMinWorkers`, `WithWorkerWaitTimeout`. Resident (takes Plans over REST or the Web UI): the entry point is being added in [#33](https://github.com/jacexh/ultron/issues/33) |
+| `MasterRunner`, `NewMasterRunner()`, `Launch(grpcServerOptions...)`, `StartPlan`, `StopPlan` | Controller, one-shot: `ultron.Run(ctx, plan, ultron.WithListener(lis), ultron.WithServerOptions(...))`, with `WithExpectedWorkers`, `WithMinWorkers`, `WithWorkerWaitTimeout`. Resident (takes Plans over REST or the Web UI): `ctl, err := ultron.NewController(defaultPlan, opts...)`, then `ctl.Serve(ctx)`; `*ultron.Controller` is an `http.Handler` you mount on your own `http.Server` (see [`example/resident`](../example/resident)) |
 | `SlaveRunner`, `NewSlaveRunner()`, `Assign(task)`, `Connect(addr, dialOptions...)` | Worker: `ultron.RunWorker(ctx, mix, ultron.WithControllerAddress(addr), ultron.WithDialOptions(...))`; it blocks, and reconnects when the connection breaks. `WithOneShot()` makes it return once its Run is over; `WithWorkerName` sets its display name |
 | `SlaveAgent` | `WorkerStatus` in `Report.Workers` |
 | `KeyPlan`, `KeyAttacker` | removed |
@@ -148,8 +148,8 @@ os.Exit(ultron.ExitCode(report, err))
 | `config.yml` in the working directory, environment variables, command-line flags read at import time | none read: everything is a Go option. Parse your own flags or environment if you want them |
 | `Option`, `ServerOption`, `LoggerOption` | removed; see the table below |
 | `Logger` (a global `*zap.Logger`, rotated to a file) | `log/slog`: ultron logs through the default logger; set it with `slog.SetDefault` |
-| The embedded Web UI | rebuilt with v3 ([#34](https://github.com/jacexh/ultron/issues/34)) |
-| The REST API (`POST /api/v1/plan`, ...) | kept on the resident Controller, redefined for v3 ([#33](https://github.com/jacexh/ultron/issues/33)) |
+| The embedded Web UI | rebuilt for v3, served by the resident Controller (`*ultron.Controller`) at `/` |
+| The REST API (`POST /api/v1/plan`, ...) | redefined for v3, served by the resident Controller under `/api/v1/` and described by [`api/openapi.json`](../api/openapi.json): `GET /api/v1/run`, `POST /api/v1/run`, `POST /api/v1/run/stop`, ... |
 
 ## Environment variables, flags and `config.yml`
 
@@ -160,7 +160,7 @@ v3 reads none of them.
 | v2 setting (`config.yml` / environment / flag) | Default | v3 |
 |---|---|---|
 | `server.grpc_addr` / `ULTRON_SERVER_GRPCADDR` / `-server-grpcaddr` | `:2021` | Controller: `ultron.WithListener(lis)` with `lis, err := net.Listen("tcp", ":2021")`. Worker: `ultron.WithControllerAddress("host:2021")` (v2 hard-wired `:2021` for the slave of a LocalRunner) |
-| `server.http_addr` / `ULTRON_SERVER_HTTPADDR` / `-server-httpaddr` | `:2017` | The address of the resident Controller's REST API and Web UI: following [#33](https://github.com/jacexh/ultron/issues/33). Prometheus: serve `ultron.NewPrometheusOutput()` on your own `http.Server` |
+| `server.http_addr` / `ULTRON_SERVER_HTTPADDR` / `-server-httpaddr` | `:2017` | The address of your own `http.Server` serving the resident Controller: `http.Server{Addr: ":2017", Handler: ctl}` with `ctl` from `ultron.NewController`; it serves the REST API, the Web UI and `/metrics`. For a one-shot Run, serve `ultron.NewPrometheusOutput()` (passed with `WithOutput`) on your own `http.Server` |
 | `logger.level` / `ULTRON_LOGGER_LEVEL` / `-logger-level` | `info` | `slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))` |
 | `logger.filename` / `ULTRON_LOGGER_FILENAME` / `-logger-filename` | none | an `slog` handler writing to the file you open |
 | `logger.max_size`, `logger.max_backups` / `ULTRON_LOGGER_MAXSIZE`, `ULTRON_LOGGER_MAXBACKUPS` / `-logger-maxsize`, `-logger-maxbackups` | 100 MB, 30 | no rotation in ultron: use a rotating writer under your `slog` handler, or let the platform rotate |

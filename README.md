@@ -176,17 +176,35 @@ err := ultron.RunWorker(ctx, mix,
 Everything else (report interval, limits, timeouts) is set on the
 Controller and handed to the Workers. Without transport credentials
 (`ultron.WithServerOptions`, `ultron.WithDialOptions`) the gRPC connection is
-not encrypted. The programs in [`example/`](example) run the same scenario
+not encrypted. The programs in [`example/`](example) run the same load test
 Local, as a Controller and as Workers.
 
 **Resident Controller, REST and Web UI.** A Controller can also stay up and
 take Plans from a REST API or its Web UI, one Run at a time, judging
 Thresholds the same way; Thresholds submitted that way use the built-in
 conditions only, and the Mix is always the one compiled into the Workers.
-The Go entry point and the REST paths are being added
-([#33](https://github.com/jacexh/ultron/issues/33),
-[#34](https://github.com/jacexh/ultron/issues/34)); see the package
-documentation once they land.
+
+```go
+ctl, err := ultron.NewController(plan, // the default Plan of the submission form; nil for none
+	ultron.WithMix(mix),               // Local; or ultron.WithListener(lis) for Workers
+)
+if err != nil {
+	log.Fatal(err)
+}
+srv := &http.Server{Addr: ":2017", Handler: ctl}
+go srv.ListenAndServe()
+err = ctl.Serve(ctx) // until ctx ends; then the Run in progress is aborted
+```
+
+`*ultron.Controller` is an `http.Handler`: the REST API under `/api/v1/`
+(described by [`api/openapi.json`](api/openapi.json), also served at
+`/api/v1/openapi.json`), the Web UI at `/` and the Prometheus metrics at
+`/metrics`. The library does not listen for HTTP itself; mount it on your
+own server. The interface has no authentication. A submitted Run waits for
+the Workers it is told to expect (`WithExpectedWorkers`, or `expectedWorkers`
+in the submission); otherwise it starts with the Workers online, or is
+refused when they are fewer than `WithMinWorkers`.
+[`example/resident`](example/resident) is a complete program.
 
 ## Writing Attackers
 

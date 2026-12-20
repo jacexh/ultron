@@ -1,7 +1,7 @@
-// Package scenario is the load test the examples run: the Mix and the Plan.
+// Package loadtest is the load test the examples run: the Mix and the Plan.
 // A Controller and its Workers build the same Mix from the same code; every
 // Worker of a Run must have the same Attacker names and weights.
-package scenario
+package loadtest
 
 import (
 	"context"
