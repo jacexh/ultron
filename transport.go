@@ -262,8 +262,8 @@ func newPipe() (*pipeEnd[controllerMessage, workerMessage], *pipeEnd[workerMessa
 	toWorker := make(chan controllerMessage, pipeBuffer)
 	toController := make(chan workerMessage, pipeBuffer)
 	state := &pipeState{done: make(chan struct{})}
-	return &pipeEnd[controllerMessage, workerMessage]{out: toWorker, in: toController, state: state},
-		&pipeEnd[workerMessage, controllerMessage]{out: toController, in: toWorker, state: state}
+	return &pipeEnd[controllerMessage, workerMessage]{out: toWorker, in: toController, state: state, own: make(chan struct{})},
+		&pipeEnd[workerMessage, controllerMessage]{out: toController, in: toWorker, state: state, own: make(chan struct{})}
 }
 
 type pipeState struct {
@@ -282,11 +282,17 @@ type pipeEnd[Out, In any] struct {
 	out   chan<- Out
 	in    <-chan In
 	state *pipeState
+	// own is closed when this end is closed while the pipe is cut: the
+	// other end does not learn about it.
+	own     chan struct{}
+	ownOnce sync.Once
 }
 
 func (p *pipeEnd[Out, In]) Send(ctx context.Context, m Out) error {
 	select {
 	case <-p.state.done:
+		return errConnClosed
+	case <-p.own:
 		return errConnClosed
 	default:
 	}
@@ -330,6 +336,8 @@ func (p *pipeEnd[Out, In]) Recv(ctx context.Context) (In, error) {
 			default:
 			}
 			return zero, io.EOF
+		case <-p.own:
+			return zero, errConnClosed
 		case <-ctx.Done():
 			return zero, context.Cause(ctx)
 		}
@@ -337,6 +345,10 @@ func (p *pipeEnd[Out, In]) Recv(ctx context.Context) (In, error) {
 }
 
 func (p *pipeEnd[Out, In]) Close() error {
+	if p.state.cut.Load() {
+		p.ownOnce.Do(func() { close(p.own) })
+		return nil
+	}
 	p.state.once.Do(func() { close(p.state.done) })
 	return nil
 }

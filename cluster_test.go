@@ -446,3 +446,142 @@ func TestARunIsAbortedWhenFewerWorkersThanTheMinimumRemain(t *testing.T) {
 		}
 	})
 }
+
+func TestALostWorkerStopsFirstThenTheControllerRebalancesAndItComesBackAsANewWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTracker("a", 100*time.Millisecond)
+		mix := mixOf(a)
+		cluster := ultron.NewCluster()
+		start := time.Now()
+		result := runAsync(t, closedPlan(4, 20*time.Second), cluster.Controller(), ultron.WithExpectedWorkers(2))
+		startWorker(t, cluster, mix, "w0")
+		time.Sleep(10 * time.Millisecond)
+		startWorker(t, cluster, mix, "w1")
+
+		// Heartbeats and reports flow once per second; after the one at 3s
+		// the network of w0 goes silent.
+		time.Sleep(3*time.Second + 50*time.Millisecond - time.Since(start))
+		cluster.Partition("w0")
+
+		// w0 gives up 5s after it last heard from the Controller, and stops
+		// its load at once; the Controller has not let it go yet.
+		time.Sleep(4900 * time.Millisecond) // 7.95s
+		if got := a.busyNow(); !equalCounts(got, map[int]int{0: 2, 1: 2}) {
+			t.Errorf("busy Virtual Users at 7.95s = %v, want 2 and 2", got)
+		}
+		time.Sleep(100 * time.Millisecond) // 8.05s
+		if got := a.busyNow(); !equalCounts(got, map[int]int{1: 2}) {
+			t.Errorf("busy Virtual Users at 8.05s = %v, want only Worker 1's 2", got)
+		}
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		left := eventsOf(report, ultron.EventWorkerLeft)
+		if len(left) != 1 || left[0].Worker.Index != 0 || left[0].Time.Sub(start) <= 8*time.Second || !strings.Contains(left[0].Message, "lost") {
+			t.Errorf("left events = %+v, want Worker 0 lost after 8s", left)
+		}
+		joined := eventsOf(report, ultron.EventWorkerJoined)
+		if len(joined) != 1 || joined[0].Worker.Index != 2 || joined[0].Worker.Name != "w0" {
+			t.Errorf("joined events = %+v, want w0 back as Worker 2", joined)
+		}
+		// In the end Workers 1 and 2 share the load.
+		if got := a.vuCounts(); got[2] != 2 {
+			t.Errorf("Virtual Users of Worker 2 = %d, want 2", got[2])
+		}
+		if len(report.Workers) != 3 || report.Workers[0].LeaveTime.IsZero() || !report.Workers[2].LeaveTime.IsZero() {
+			t.Errorf("Report.Workers = %+v, want Workers 0 (left), 1 and 2", report.Workers)
+		}
+	})
+}
+
+func TestASegmentIsFinalizedWithoutTheWorkersThatDoNotReportInTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		// w1 goes silent just before the Stage ends; it is not considered
+		// lost for a minute, so the segment waits for it until the
+		// finalization wait (2s) plus a report period ran out.
+		result := runAsync(t, closedPlan(2, 5*time.Second), cluster.Controller(), ultron.WithExpectedWorkers(2),
+			ultron.WithLossTimeout(time.Minute), ultron.WithFinalizeTimeout(2*time.Second))
+		startWorker(t, cluster, mix, "w0")
+		time.Sleep(10 * time.Millisecond)
+		startWorker(t, cluster, mix, "w1")
+		synctest.Wait()
+		start := time.Now()
+		time.Sleep(4500 * time.Millisecond)
+		cluster.Partition("w1")
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if took := time.Since(start); took != 8*time.Second {
+			t.Errorf("the Run returned after %v, want 8s", took)
+		}
+		steady := report.Stages[0].Steady
+		if steady == nil || !steady.Final || len(steady.MissingWorkers) != 1 || steady.MissingWorkers[0] != 1 {
+			t.Fatalf("Steady segment = %+v, want final without Worker 1", steady)
+		}
+		var warned bool
+		for _, e := range eventsOf(report, ultron.EventWarning) {
+			warned = warned || strings.Contains(e.Message, "without Workers 1 (w1)")
+		}
+		if !warned {
+			t.Errorf("events = %+v, want a warning naming Worker 1", report.Events)
+		}
+		if report.EndReason != ultron.EndCompleted {
+			t.Errorf("EndReason = %q, want completed", report.EndReason)
+		}
+	})
+}
+
+func TestArrivalRateAndMaxVirtualUsersAreSplitEvenly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTracker("a", 50*time.Millisecond)
+		mix := mixOf(a)
+		cluster := ultron.NewCluster()
+		startWorkers(t, cluster, mix, "w0", "w1")
+		// 10/s overall, 5/s per Worker; at most 4 Virtual Users overall, 2
+		// per Worker, while each Attack takes 50ms.
+		report, err := ultron.Run(t.Context(), planOf(ultron.Stage{
+			Load: ultron.OpenModel{ArrivalRate: 10, MaxVirtualUsers: 4},
+			Exit: ultron.ExitAfter(9900 * time.Millisecond),
+		}), cluster.Controller(), ultron.WithExpectedWorkers(2))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		a.mu.Lock()
+		perWorker := map[int]int{0: a.attacks[0], 1: a.attacks[1]}
+		a.mu.Unlock()
+		if !equalCounts(perWorker, map[int]int{0: 50, 1: 50}) {
+			t.Errorf("Attacks per Worker = %v, want 50 each", perWorker)
+		}
+		if got := attackerRow(t, report, "a").Attacks; got != 100 {
+			t.Errorf("Attacks = %d, want 100", got)
+		}
+	})
+}
+
+func TestMaxVirtualUsersCapEachWorkersShare(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTracker("a", time.Second)
+		mix := mixOf(a)
+		cluster := ultron.NewCluster()
+		startWorkers(t, cluster, mix, "w0", "w1")
+		// 20/s of one-second Attacks would need 20 Virtual Users; 6 are
+		// allowed, 3 per Worker.
+		if _, err := ultron.Run(t.Context(), planOf(ultron.Stage{
+			Load: ultron.OpenModel{ArrivalRate: 20, MaxVirtualUsers: 6},
+			Exit: ultron.ExitAfter(5 * time.Second),
+		}), cluster.Controller(), ultron.WithExpectedWorkers(2)); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !equalCounts(a.peak, map[int]int{0: 3, 1: 3}) {
+			t.Errorf("most Attacks in progress per Worker = %v, want 3 each", a.peak)
+		}
+	})
+}
