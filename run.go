@@ -306,6 +306,39 @@ func WithLossTimeout(d time.Duration) Option {
 // Run never exits the process and reads no command line, environment or
 // configuration file; everything is configured through opts.
 func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
+	cfg := newConfig(opts)
+	if err := plan.validateForRun(); err != nil {
+		return nil, err
+	}
+	if err := cfg.check(plan); err != nil {
+		return nil, err
+	}
+
+	// The nodes outlive ctx: when it ends, the Controller aborts the Run
+	// through the Workers and waits for their last report.
+	nodes, stopNodes := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopNodes()
+	l, closeNodes := cfg.startNodes(nodes, true)
+	defer closeNodes()
+
+	c := newController(&cfg)
+	if cfg.onController != nil {
+		cfg.onController(c)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		c.serve(nodes, l)
+	}()
+	report, err := c.runPlan(ctx, plan)
+	// Let the Workers go before the listener closes.
+	stopNodes()
+	<-served
+	return report, err
+}
+
+// newConfig applies opts to the defaults.
+func newConfig(opts []Option) config {
 	cfg := config{
 		reportInterval: defaultReportInterval,
 		quantiles:      defaultQuantiles,
@@ -329,57 +362,56 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	// Messages come once per report period: a shorter loss timeout would
 	// lose the other side between two of them.
 	cfg.lossTimeout = max(cfg.lossTimeout, 2*cfg.reportInterval)
-	if err := plan.validateForRun(); err != nil {
-		return nil, err
-	}
-	local := cfg.transport == nil && cfg.netListener == nil
-	if local && cfg.mix == nil {
-		return nil, errors.New("ultron: no Mix to run; pass WithMix")
+	return cfg
+}
+
+// local reports whether the Controller runs its own Worker in-process.
+func (cfg *config) local() bool {
+	return cfg.transport == nil && cfg.netListener == nil
+}
+
+// check rejects a configuration the Controller cannot work with, and a Plan
+// (nil for none) aimed at Attackers outside the Mix.
+func (cfg *config) check(plan *Plan) error {
+	if cfg.local() && cfg.mix == nil {
+		return errors.New("ultron: no Mix to run; pass WithMix")
 	}
 	if cfg.mix != nil {
 		if err := cfg.mix.validate(); err != nil {
-			return nil, err
+			return err
 		}
-		if err := plan.validateTargets(cfg.mix.names()); err != nil {
-			return nil, err
+		if plan != nil {
+			if err := plan.validateTargets(cfg.mix.names()); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
+}
 
-	// The nodes outlive ctx: when it ends, the Controller aborts the Run
-	// through the Workers and waits for their last report.
-	nodes, stopNodes := context.WithCancel(context.WithoutCancel(ctx))
-	defer stopNodes()
+// startNodes returns the listener the Controller accepts Workers through:
+// the gRPC server of WithListener, the transport of a test, or, Local, an
+// in-process one with its Worker started; oneShot makes that Worker return
+// after its first Run. The Worker runs until nodes ends; closeNodes closes
+// the listener and waits for the Worker.
+func (cfg *config) startNodes(nodes context.Context, oneShot bool) (l listener, closeNodes func()) {
 	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	l := cfg.transport
+	closeListener := func() {}
+	l = cfg.transport
 	switch {
 	case cfg.netListener != nil:
 		g := newGRPCListener(cfg.netListener, cfg.serverOptions...)
-		defer g.Close()
-		l = g
-	case local:
+		l, closeListener = g, func() { g.Close() }
+	case cfg.local():
 		// Local: one Controller and one Worker over the in-process
 		// transport.
 		inProcess := newInProcessListener()
-		defer inProcess.Close()
-		l = inProcess
-		wc := workerConfig{name: "local", oneShot: true, dial: inProcess.Dial, beforeDispatch: cfg.beforeDispatch}
+		l, closeListener = inProcess, func() { inProcess.Close() }
+		wc := workerConfig{name: "local", oneShot: oneShot, dial: inProcess.Dial, beforeDispatch: cfg.beforeDispatch}
 		wg.Go(func() { _ = runWorker(nodes, cfg.mix, &wc) })
 	}
-
-	c := newController(&cfg)
-	if cfg.onController != nil {
-		cfg.onController(c)
+	return l, func() {
+		closeListener()
+		wg.Wait()
 	}
-	served := make(chan struct{})
-	go func() {
-		defer close(served)
-		c.serve(nodes, l)
-	}()
-	report, err := c.runPlan(ctx, plan)
-	// Let the Workers go before the listener closes.
-	stopNodes()
-	<-served
-	return report, err
 }

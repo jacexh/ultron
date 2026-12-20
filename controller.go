@@ -22,21 +22,40 @@ var ErrWorkerWaitTimeout = errors.New("ultron: timed out waiting for the expecte
 // errRunInProgress refuses a Run while another one is going on.
 var errRunInProgress = errors.New("ultron: a Run is already in progress")
 
+// errControllerStopped is what a Run gets when its Controller stops.
+var errControllerStopped = errors.New("ultron: the Controller stopped")
+
+// errStopped is the cause of a Run a user stopped (see controller.stop).
+var errStopped = errors.New("ultron: the Run was stopped")
+
+// runPhase is where the Controller is with its latest Run.
+type runPhase string
+
+const (
+	phaseIdle     runPhase = "idle"     // no Run yet
+	phaseRunning  runPhase = "running"  // a Run is in progress
+	phaseFinished runPhase = "finished" // the latest Run is over
+)
+
 // controller accepts Workers and carries out Plans over them, one Run at a
 // time, adding up their statistics into the Report. Its state belongs to
 // the goroutine of serve; snapshot reads the Run under mu.
 type controller struct {
 	cfg *config
 
-	// mu guards state, which the loop changes and snapshot reads, and
-	// orders what is handed to the outputs.
+	// mu guards state and phase, which the loop changes and snapshot
+	// reads, and orders what is handed to the outputs and pushed to the
+	// subscribers of hub.
 	mu      sync.Mutex
 	state   *runState
+	phase   runPhase
 	outputs *outputSet
+	hub     pushHub
 
 	incoming chan registered
 	inbox    chan inbound
 	requests chan *runRequest
+	calls    chan func() // run on the loop goroutine
 	loopDone chan struct{}
 
 	// Used by the loop goroutine only.
@@ -53,7 +72,9 @@ func newController(cfg *config) *controller {
 		incoming: make(chan registered),
 		inbox:    make(chan inbound),
 		requests: make(chan *runRequest),
+		calls:    make(chan func()),
 		loopDone: make(chan struct{}),
+		phase:    phaseIdle,
 		sessions: map[int]*session{},
 	}
 }
@@ -64,6 +85,11 @@ type runRequest struct {
 	plan   *Plan
 	result chan runResult
 	wait   *time.Timer // while waiting for the expected Workers
+	// expected, when positive, replaces the expected number of Workers
+	// of the configuration for this Run.
+	expected int
+	// started, if not nil, is closed when the Run starts.
+	started chan struct{}
 }
 
 type runResult struct {
@@ -108,6 +134,7 @@ type session struct {
 	ctx      context.Context // ends the conversation abruptly
 	cancel   context.CancelFunc
 	written  chan struct{} // closed when the writer returned
+	joined   time.Time     // when it registered
 	lastSeen time.Time
 	lastSeq  uint64
 	closed   bool
@@ -146,23 +173,62 @@ type inbound struct {
 // runPlan carries out plan over the Workers of the Controller and returns
 // its Report. When ctx ends, the Run is aborted.
 func (c *controller) runPlan(ctx context.Context, plan *Plan) (*Report, error) {
-	req := &runRequest{ctx: ctx, plan: plan, result: make(chan runResult, 1)}
+	return c.submit(&runRequest{ctx: ctx, plan: plan})
+}
+
+// submit hands q to the loop and waits for the outcome of its Run.
+func (c *controller) submit(q *runRequest) (*Report, error) {
+	q.result = make(chan runResult, 1)
 	select {
-	case c.requests <- req:
+	case c.requests <- q:
 	case <-c.loopDone:
-		return nil, errors.New("ultron: the Controller stopped")
+		return nil, errControllerStopped
 	}
 	select {
-	case res := <-req.result:
+	case res := <-q.result:
 		return res.report, res.err
 	case <-c.loopDone:
-		return nil, errors.New("ultron: the Controller stopped")
+		return nil, errControllerStopped
 	}
+}
+
+// call runs f on the loop goroutine and waits for it. It returns false,
+// without running f, once the loop has ended.
+func (c *controller) call(f func()) bool {
+	done := make(chan struct{})
+	select {
+	case c.calls <- func() { f(); close(done) }:
+		<-done
+		return true
+	case <-c.loopDone:
+		return false
+	}
+}
+
+// stop aborts the Run in progress, or refuses the one waiting for its
+// Workers. It returns false if there is neither. Loop goroutine only.
+func (c *controller) stop() bool {
+	if q := c.waiting; q != nil {
+		c.waiting = nil
+		q.wait.Stop()
+		q.respond(nil, errStopped)
+		return true
+	}
+	r := c.run
+	if r == nil {
+		return false
+	}
+	if r.aborted != nil {
+		r.err = errStopped
+		c.abort(time.Now())
+	}
+	return true
 }
 
 // serve accepts Workers through l and serves Runs until ctx ends.
 func (c *controller) serve(ctx context.Context, l listener) {
 	defer close(c.loopDone)
+	defer c.closeHub()
 	go func() {
 		for {
 			conn, err := l.Accept(ctx)
@@ -196,13 +262,15 @@ func (c *controller) serve(ctx context.Context, l listener) {
 			c.receive(in)
 		case q := <-c.requests:
 			c.request(q)
+		case f := <-c.calls:
+			f()
 		case now := <-hub.C:
 			c.tick(now)
 
 		case <-waitC:
 			q := c.waiting
 			c.waiting = nil
-			q.respond(nil, fmt.Errorf("%w: %d of %d Workers connected within %v", ErrWorkerWaitTimeout, len(c.sessions), c.wantWorkers(), c.cfg.workerWait))
+			q.respond(nil, fmt.Errorf("%w: %d of %d Workers connected within %v", ErrWorkerWaitTimeout, len(c.sessions), c.wantWorkers(q), c.cfg.workerWait))
 		case <-waitDone:
 			q := c.waiting
 			c.waiting = nil
@@ -242,7 +310,7 @@ func timerC(t *time.Timer) <-chan time.Time {
 func (c *controller) shutdown() {
 	if r := c.run; r != nil {
 		now := time.Now()
-		r.err = errors.New("ultron: the Controller stopped")
+		r.err = errControllerStopped
 		r.aborted = nil
 		c.mu.Lock()
 		c.state.abort(now)
@@ -251,7 +319,7 @@ func (c *controller) shutdown() {
 	}
 	if q := c.waiting; q != nil {
 		q.wait.Stop()
-		q.respond(nil, errors.New("ultron: the Controller stopped"))
+		q.respond(nil, errControllerStopped)
 	}
 	// Hand over what is queued, for a while.
 	deadline := time.NewTimer(c.cfg.reportInterval)
@@ -335,7 +403,7 @@ func (c *controller) admit(in registered) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{
 		index: c.nextIndex, reg: in.reg, conn: in.conn, out: make(chan controllerMessage, sessionBuffer),
-		ctx: ctx, cancel: cancel, written: make(chan struct{}), lastSeen: now,
+		ctx: ctx, cancel: cancel, written: make(chan struct{}), joined: now, lastSeen: now,
 	}
 	c.nextIndex++
 	c.sessions[s.index] = s
@@ -381,11 +449,12 @@ func (c *controller) admit(in registered) {
 		c.mu.Unlock()
 		c.rebalance(now)
 	}
-	if q := c.waiting; q != nil && len(c.sessions) >= c.wantWorkers() {
+	if q := c.waiting; q != nil && len(c.sessions) >= c.wantWorkers(q) {
 		c.waiting = nil
 		q.wait.Stop()
 		c.startRun(q)
 	}
+	c.pushWorkers()
 }
 
 func (s *session) status(now time.Time) WorkerStatus {
@@ -401,6 +470,7 @@ func (c *controller) drop(s *session, reason string) {
 	s.cancel()
 	close(s.out)
 	delete(c.sessions, s.index)
+	defer c.pushWorkers()
 	r := c.run
 	if r == nil {
 		return
@@ -475,8 +545,12 @@ func (c *controller) onlineIndexes() []int {
 	return out
 }
 
-// wantWorkers is how many Workers a Run waits for before it starts.
-func (c *controller) wantWorkers() int {
+// wantWorkers is how many Workers the Run q asks for waits for before it
+// starts.
+func (c *controller) wantWorkers(q *runRequest) int {
+	if q.expected > 0 {
+		return q.expected
+	}
 	if c.cfg.expectedWorkers > 0 {
 		return c.cfg.expectedWorkers
 	}
@@ -489,7 +563,7 @@ func (c *controller) request(q *runRequest) {
 		q.respond(nil, errRunInProgress)
 		return
 	}
-	if len(c.sessions) >= c.wantWorkers() {
+	if len(c.sessions) >= c.wantWorkers(q) {
 		c.startRun(q)
 		return
 	}
@@ -530,9 +604,14 @@ func (c *controller) startRun(q *runRequest) {
 	for _, i := range online {
 		c.state.join(c.sessions[i].status(now), now, false)
 	}
+	c.phase = phaseRunning
 	c.outputs.runStart(RunInfo{Plan: q.plan.name, Stages: q.plan.Stages(), StartTime: now, Labels: c.state.labels()})
 	c.mu.Unlock()
 	c.startStage(0, now)
+	c.pushWorkers()
+	if q.started != nil {
+		close(q.started)
+	}
 }
 
 // startStage starts Stage i, or stops the Workers when no Stage is left.
@@ -544,6 +623,9 @@ func (c *controller) startStage(i int, now time.Time) {
 	}
 	c.mu.Lock()
 	share := c.state.startStage(i, now)
+	if share != nil {
+		c.pushStateLocked(now) // a Stage started
+	}
 	c.mu.Unlock()
 	r.share = share
 	if share == nil {
@@ -698,7 +780,10 @@ func (c *controller) end(now time.Time) {
 	}
 	c.mu.Lock()
 	c.state.finish(now, reason)
+	c.phase = phaseFinished
 	rep := c.state.report(now)
+	c.pushLocked(pushState, c.stateDocLocked(rep, now))
+	c.pushWorkersLocked()
 	c.mu.Unlock()
 	for _, i := range c.onlineIndexes() {
 		c.sessions[i].push(controllerMessage{runEnd: &runEnd{run: r.id}})
@@ -709,9 +794,11 @@ func (c *controller) end(now time.Time) {
 
 // timePointLocked hands a time point to the outputs. c.mu is held.
 func (c *controller) timePointLocked(p TimePoint) {
+	c.pushLocked(pushTimePoint, p)
 	for _, msg := range c.outputs.timePoint(p) {
 		c.eventLocked(Event{Kind: EventWarning, Time: p.Time, Message: msg}, true)
 	}
+	c.pushWorkersLocked()
 }
 
 // eventLocked records an event and hands it to the outputs. c.mu is held.
@@ -719,6 +806,9 @@ func (c *controller) timePointLocked(p TimePoint) {
 func (c *controller) eventLocked(e Event, fromOutput bool) {
 	if e.Kind != EventSegmentFinalized {
 		c.state.events = append(c.state.events, e)
+		c.pushLocked(pushEvent, e)
+	} else {
+		c.pushLocked(pushSegment, segmentDoc{Segment: e.Segment, Thresholds: c.state.stageVerdicts(e.Segment.Stage)})
 	}
 	c.outputs.event(e, fromOutput)
 }

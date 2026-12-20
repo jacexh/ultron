@@ -14,6 +14,12 @@ test:
 vet:
 	go vet $(PACKAGES)
 
+# Every sub-module requires the same version of the core: they are released
+# together (see docs/release.md).
+.PHONY: versions
+versions:
+	@scripts/release.sh check
+
 .PHONY: benchmark
 benchmark:
 	go test -run='^$$' -bench=. $(PACKAGES)

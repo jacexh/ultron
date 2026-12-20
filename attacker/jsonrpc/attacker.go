@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jacexh/ultron/v2"
+	"github.com/jacexh/ultron/v3"
 )
 
 type (
@@ -75,7 +75,6 @@ var (
 			DialContext: (&net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
-				DualStack: true,
 			}).DialContext,
 			DisableKeepAlives:     false,
 			MaxIdleConns:          1000,
@@ -141,9 +140,6 @@ func (j *JSONRPCAttacker) Fire(ctx context.Context) error {
 	if j.prepareFunc == nil {
 		panic("call Apply(WithPrepareFunc()) first")
 	}
-
-	ctx = ultron.AllocateStorageInContext(ctx)
-	defer ultron.ClearStorageInContext(ctx)
 
 	v := atomic.AddInt32(&j.id, 1)
 	payload := &Request{
@@ -230,11 +226,17 @@ func WithClient(client *http.Client) Option {
 	}
 }
 
+// WithTimeout sets the time limit of each call, as http.Client.Timeout. On
+// the default client, which every JSONRPCAttacker shares, it gives the
+// JSONRPCAttacker a copy of its own first, still sharing the connection
+// pool.
 func WithTimeout(d time.Duration) Option {
 	return func(j *JSONRPCAttacker) {
-		if j.client != nil {
-			j.client.Timeout = d
+		if j.client == defaultHTTPClient {
+			c := *defaultHTTPClient
+			j.client = &c
 		}
+		j.client.Timeout = d
 	}
 }
 

@@ -19,6 +19,7 @@ type runState struct {
 	// they joined.
 	workers    []int
 	workerInfo []*WorkerStatus
+	leftReason map[int]string // how each Worker that left did
 
 	// limits caps the names across Workers, each of which caps its own.
 	limits *limits
@@ -392,6 +393,10 @@ func (r *runState) leave(index int, now time.Time, reason string) bool {
 	}
 	info := r.worker(index)
 	info.LeaveTime = now
+	if r.leftReason == nil {
+		r.leftReason = map[int]string{}
+	}
+	r.leftReason[index] = reason
 	e := *info
 	r.onEvent(Event{Kind: EventWorkerLeft, Time: now, Worker: &e,
 		Message: fmt.Sprintf("worker %s left: %s", r.workerName(index), reason)}, false)
@@ -501,7 +506,9 @@ func (r *runState) level(i int, now time.Time) float64 {
 	if !st.end.IsZero() && st.end.Before(now) {
 		now = st.end
 	}
-	t := now.Sub(st.start)
+	// A time point may be cut at a moment the loop read before it started
+	// the Stage: the curve starts at the Stage's start.
+	t := max(now.Sub(st.start), 0)
 	switch m := st.stage.Load.(type) {
 	case ClosedModel:
 		return float64(closedLevel(st.from, m.Concurrency, m.Ramp, t))
