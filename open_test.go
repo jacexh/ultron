@@ -318,3 +318,13 @@ func TestAdjacentOpenModelStagesMoveSmoothlyFromTheRateReached(t *testing.T) {
 		assertTimes(t, times(), want)
 	})
 }
+
+func TestOpenModelAtRateZeroStartsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(time.Millisecond)))
+		report := runLocal(t, planOf(ultron.Stage{Load: ultron.OpenModel{}, Exit: ultron.ExitAfter(2 * time.Second)}), mix)
+		if seg := report.Stages[0].Steady; seg.Total.Attacks != 0 || seg.Dropped.Planned != 0 {
+			t.Errorf("Steady = %+v, want nothing planned", seg)
+		}
+	})
+}

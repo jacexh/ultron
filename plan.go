@@ -279,6 +279,9 @@ func openPlanned(from, to float64, ramp, t time.Duration) float64 {
 // planned: the moment openPlanned reaches n. ok is false if the curve never
 // gets there.
 func openTime(from, to float64, ramp time.Duration, n int64) (at time.Duration, ok bool) {
+	if from <= 0 && to <= 0 {
+		return 0, false
+	}
 	if n <= 0 {
 		return 0, true
 	}

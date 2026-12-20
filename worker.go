@@ -465,6 +465,10 @@ type vuPool struct {
 
 	openBusy atomic.Int64 // Virtual Users running an Open Model Attack
 
+	// abortEnded is closed once the first abort stopped waiting; used by
+	// the Worker's loop goroutine only.
+	abortEnded chan struct{}
+
 	mu   sync.Mutex
 	idle []*virtualUser // the last one is the first to be reused
 }
@@ -591,6 +595,7 @@ func (p *vuPool) stop() <-chan struct{} {
 // The returned channel receives how many Virtual Users had not returned
 // after timeout, or 0 as soon as all of them have.
 func (p *vuPool) abortAsync(timeout time.Duration) <-chan int {
+	p.abortEnded = make(chan struct{})
 	p.cancelAttacks(func(segmentKey) bool { return true })
 	p.cancel()
 	busy := slices.Clone(p.all)
@@ -603,6 +608,7 @@ func (p *vuPool) abortAsync(timeout time.Duration) <-chan int {
 	go func() {
 		t := time.NewTimer(timeout)
 		defer t.Stop()
+		defer close(p.abortEnded)
 		select {
 		case <-done:
 			out <- 0
@@ -620,8 +626,13 @@ func (p *vuPool) abortAsync(timeout time.Duration) <-chan int {
 }
 
 // abort cancels the Attacks in progress and waits at most timeout for every
-// Virtual User to return.
+// Virtual User to return. After an earlier abort it waits no longer than
+// that one did.
 func (p *vuPool) abort(timeout time.Duration) {
+	if p.abortEnded != nil {
+		<-p.abortEnded
+		return
+	}
 	<-p.abortAsync(timeout)
 }
 

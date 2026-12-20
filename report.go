@@ -12,7 +12,8 @@ type Report struct {
 	StartTime time.Time
 	// EndTime is when the last Stage's Exit Condition was met, or when the
 	// Run was aborted; zero while the Run is in progress. Attacks in
-	// progress at that moment are still completed and counted.
+	// progress at that moment are still completed and counted, unless the
+	// Run was aborted: then they are cancelled and only counted as such.
 	EndTime time.Time
 	// EndReason says why the Run ended; empty while it is in progress.
 	EndReason EndReason

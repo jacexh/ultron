@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -163,6 +164,10 @@ func TestRunStopsWhenContextEnds(t *testing.T) {
 	})
 }
 
+func openPlan(m ultron.OpenModel, exit ultron.ExitCondition) *ultron.Plan {
+	return planOf(ultron.Stage{Load: m, Exit: exit})
+}
+
 func TestRunRejectsPlansItCannotCarryOut(t *testing.T) {
 	attacker := newAttacker("a", sleeping(time.Millisecond))
 	closed := func(c int, ramp time.Duration) ultron.ClosedModel {
@@ -195,6 +200,13 @@ func TestRunRejectsPlansItCannotCarryOut(t *testing.T) {
 		"empty mix":                      {closedPlan(1, time.Second), ultron.NewMix()},
 		"duplicate attacker":             {closedPlan(1, time.Second), duplicate},
 		"zero weight":                    {closedPlan(1, time.Second), zeroWeight},
+		"negative arrival rate":          {openPlan(ultron.OpenModel{ArrivalRate: -1}, ultron.ExitAfter(time.Second)), mixOf(attacker)},
+		"NaN arrival rate":               {openPlan(ultron.OpenModel{ArrivalRate: math.NaN()}, ultron.ExitAfter(time.Second)), mixOf(attacker)},
+		"infinite arrival rate":          {openPlan(ultron.OpenModel{ArrivalRate: math.Inf(1)}, ultron.ExitAfter(time.Second)), mixOf(attacker)},
+		"zero arrival rate until count":  {openPlan(ultron.OpenModel{}, ultron.ExitAfterAttacks(10)), mixOf(attacker)},
+		"negative max virtual users":     {openPlan(ultron.OpenModel{ArrivalRate: 1, MaxVirtualUsers: -1}, ultron.ExitAfter(time.Second)), mixOf(attacker)},
+		"negative open ramp":             {openPlan(ultron.OpenModel{ArrivalRate: 1, Ramp: -time.Second}, ultron.ExitAfter(time.Second)), mixOf(attacker)},
+		"open ramp as long as the stage": {openPlan(ultron.OpenModel{ArrivalRate: 1, Ramp: time.Second}, ultron.ExitAfter(time.Second)), mixOf(attacker)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var opts []ultron.Option
