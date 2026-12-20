@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -542,4 +543,123 @@ func TestRunRejectsANegativeAttackTimeout(t *testing.T) {
 	if _, err := ultron.Run(t.Context(), plan, ultron.WithMix(mixOf(newAttacker("a", sleeping(time.Second))))); err == nil {
 		t.Error("Run accepted a negative Attack timeout")
 	}
+}
+
+// metricOf finds the custom metric named name in row.
+func metricOf(t *testing.T, row ultron.AttackerReport, name string) ultron.MetricReport {
+	t.Helper()
+	for _, m := range row.Metrics {
+		if m.Name == name {
+			return m
+		}
+	}
+	t.Fatalf("attacker %q has no metric %q; it has %+v", row.Name, name, row.Metrics)
+	return ultron.MetricReport{}
+}
+
+func TestCustomMetricsAreSplitBySegmentAndAppearInTheTimeSeries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Each 1s Attack counts 100 bytes and observes a TTFB of 10, 20,
+		// 30, ... Stage 0 (0..2.5s) gets the Attacks started at 0, 1 and
+		// 2s; Stage 1 (2.5..4.5s) those started at 3 and 4s.
+		n := 0
+		mix := mixOf(newAttacker("a", func(ctx context.Context) error {
+			n++
+			ultron.Count(ctx, "bytes", 100)
+			ultron.Observe(ctx, "ttfb", float64(10*n))
+			time.Sleep(time.Second)
+			return nil
+		}))
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(2500 * time.Millisecond)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(2 * time.Second)},
+		)
+		rec := &recorder{}
+		report := runLocal(t, plan, mix, ultron.WithOutput(rec))
+
+		for i, want := range []struct {
+			total         int64
+			rate          float64
+			count         uint64
+			minTTFB, maxT float64
+		}{{300, 120, 3, 10, 30}, {200, 100, 2, 40, 50}} {
+			row := segmentRow(t, report.Stages[i].Steady, "a")
+			bytes := metricOf(t, row, "bytes")
+			if bytes.Kind != ultron.MetricCount || bytes.Total != want.total || bytes.Values != nil {
+				t.Errorf("stage %d bytes = %+v, want a counter of %d", i, bytes, want.total)
+			}
+			assertNear(t, "bytes rate", bytes.Rate, want.rate, 1e-9)
+			ttfb := metricOf(t, row, "ttfb")
+			if ttfb.Kind != ultron.MetricObserve || ttfb.Values == nil {
+				t.Fatalf("stage %d ttfb = %+v, want an observed distribution", i, ttfb)
+			}
+			if v := ttfb.Values; v.Count() != want.count || v.Min() != want.minTTFB || v.Max() != want.maxT {
+				t.Errorf("stage %d ttfb count, min, max = %d, %v, %v; want %d, %v, %v", i, v.Count(), v.Min(), v.Max(), want.count, want.minTTFB, want.maxT)
+			}
+		}
+		if total := metricOf(t, attackerRow(t, report, "a"), "bytes").Total; total != 500 {
+			t.Errorf("Run bytes = %d, want 500", total)
+		}
+		ttfb := metricOf(t, attackerRow(t, report, "a"), "ttfb").Values
+		assertNear(t, "Run ttfb p50", ttfb.Quantile(0.5), 30, 0.01)
+
+		// The time series carries them by completion time.
+		var bytes int64
+		var observed uint64
+		var maxTTFB float64
+		for _, p := range rec.final.TimeSeries {
+			for _, m := range p.Attackers[0].Metrics {
+				switch m.Kind {
+				case ultron.MetricCount:
+					bytes += m.Total
+				case ultron.MetricObserve:
+					observed += m.Count
+					maxTTFB = max(maxTTFB, m.Max)
+					if len(m.Quantiles) != 5 {
+						t.Errorf("observed metric point has %d quantiles, want the 5 default ones", len(m.Quantiles))
+					}
+				}
+			}
+		}
+		if bytes != 500 || observed != 5 || maxTTFB != 50 {
+			t.Errorf("time series bytes, observations, max ttfb = %d, %d, %v; want 500, 5, 50", bytes, observed, maxTTFB)
+		}
+	})
+}
+
+func TestCustomMetricsBeyondTheLimitAreDroppedWithOneWarning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 22 names per Attack; the default limit is 20.
+		mix := mixOf(newAttacker("a", func(ctx context.Context) error {
+			for i := range 22 {
+				ultron.Count(ctx, fmt.Sprintf("m%02d", i), 1)
+			}
+			time.Sleep(time.Second)
+			return nil
+		}))
+		report := runLocal(t, closedPlan(1, 2500*time.Millisecond), mix)
+
+		row := attackerRow(t, report, "a")
+		if len(row.Metrics) != 20 || row.Metrics[19].Name != "m19" {
+			t.Errorf("Metrics = %+v, want m00..m19", row.Metrics)
+		}
+		if w := warningsAbout(report, "custom metric names"); len(w) != 1 {
+			t.Errorf("warnings about custom metrics = %+v, want one", w)
+		}
+	})
+}
+
+func TestRunLabelsAppearInTheReportAndReachOutputsAsTheyAre(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		labels := map[string]string{"env": "staging", "build": "1234"}
+		rec := &recorder{}
+		report := runLocal(t, closedPlan(1, time.Second), mixOf(newAttacker("a", sleeping(time.Second))),
+			ultron.WithLabels(labels), ultron.WithOutput(rec))
+		labels["env"] = "changed after the Run started"
+
+		want := map[string]string{"env": "staging", "build": "1234"}
+		if !maps.Equal(report.Labels, want) || !maps.Equal(rec.info.Labels, want) || !maps.Equal(rec.final.Labels, want) {
+			t.Errorf("Labels in Report, RunInfo, final Report = %v, %v, %v; want %v", report.Labels, rec.info.Labels, rec.final.Labels, want)
+		}
+	})
 }
