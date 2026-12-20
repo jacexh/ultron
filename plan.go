@@ -12,12 +12,16 @@ type Plan struct {
 	name          string
 	stages        []Stage
 	attackTimeout time.Duration
+	thresholds    []Threshold
 }
 
 // Stage is one part of a Plan, defined by a Load Model and an Exit Condition.
 type Stage struct {
 	Load LoadModel
 	Exit ExitCondition
+	// Thresholds are judged on this Stage's Steady segment only, besides
+	// those of the Plan (see Plan.Threshold).
+	Thresholds []Threshold
 }
 
 // LoadModel describes how load is applied. The set is closed: it is either a
@@ -163,6 +167,16 @@ func (p *Plan) AttackTimeout() time.Duration {
 	return p.attackTimeout
 }
 
+// Threshold adds Thresholds that the Steady segment of every Stage must meet.
+func (p *Plan) Threshold(ts ...Threshold) {
+	p.thresholds = append(p.thresholds, ts...)
+}
+
+// Thresholds returns the Thresholds added with Threshold.
+func (p *Plan) Thresholds() []Threshold {
+	return append([]Threshold(nil), p.thresholds...)
+}
+
 // Stages returns the Stages of the Plan in order.
 func (p *Plan) Stages() []Stage {
 	return append([]Stage(nil), p.stages...)
@@ -178,6 +192,11 @@ func (p *Plan) validate() error {
 	}
 	if p.attackTimeout < 0 {
 		return fmt.Errorf("ultron: plan %q: the Attack timeout must not be negative, got %v", p.name, p.attackTimeout)
+	}
+	for _, t := range p.thresholds {
+		if err := t.validate(); err != nil {
+			return fmt.Errorf("%w (plan %q)", err, p.name)
+		}
 	}
 	for i, s := range p.stages {
 		fail := func(format string, args ...any) error {
@@ -213,6 +232,11 @@ func (p *Plan) validate() error {
 			return fail("Ramp %v is not shorter than the Stage's duration %v, so the Stage would have no Steady segment", ramp, s.Exit.duration)
 		case s.Exit.endless() && i != len(p.stages)-1:
 			return fail("no Exit Condition; only the last Stage may run until stopped")
+		}
+		for _, t := range s.Thresholds {
+			if err := t.validate(); err != nil {
+				return fail("%v", err)
+			}
 		}
 	}
 	return nil

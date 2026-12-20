@@ -247,6 +247,7 @@ type runState struct {
 
 	start, end time.Time
 	endReason  EndReason
+	endDetail  string
 	current    int // index of the running Stage; len(stages) once all ended
 	stages     []*stageState
 	events     []Event
@@ -280,6 +281,7 @@ type stageState struct {
 	fromRate float64
 	attacks  uint64 // completed Attacks started in the Stage
 	segments map[Phase]*segmentState
+	verdicts []ThresholdResult // nil until the Steady segment is final
 }
 
 type segmentState struct {
@@ -478,6 +480,9 @@ func (r *runState) maybeFinalize(seg *segmentState, now time.Time) {
 		}
 	}
 	seg.final = true
+	if seg.key.phase == PhaseSteady {
+		r.judgeStage(seg.key.stage, now)
+	}
 	if rep := r.segmentReport(seg.key.stage, seg.key.phase, now); rep != nil {
 		r.onEvent(Event{Kind: EventSegmentFinalized, Time: now, Segment: rep}, false)
 	}
@@ -588,6 +593,7 @@ func (r *runState) report(now time.Time) *Report {
 		StartTime:  r.start,
 		EndTime:    r.end,
 		EndReason:  r.endReason,
+		EndDetail:  r.endDetail,
 		Events:     append([]Event(nil), r.events...),
 		TimeSeries: append([]TimePoint(nil), r.series...),
 	}
@@ -604,6 +610,7 @@ func (r *runState) report(now time.Time) *Report {
 			sr.Ramp = r.segmentReport(i, PhaseRamp, now)
 			sr.Steady = r.segmentReport(i, PhaseSteady, now)
 		}
+		sr.Thresholds = r.stageVerdicts(i)
 		_, open := st.stage.Load.(OpenModel)
 		for _, seg := range st.segments {
 			for k, s := range seg.stats {
@@ -623,6 +630,7 @@ func (r *runState) report(now time.Time) *Report {
 	}
 	rep.Attackers = r.rows(total, runEnd.Sub(r.start).Seconds())
 	rep.Total = totalOf(rep.Attackers, runEnd.Sub(r.start).Seconds())
+	rep.Verdict = runVerdict(rep)
 	return rep
 }
 

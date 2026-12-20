@@ -23,6 +23,13 @@ type Report struct {
 	EndTime time.Time
 	// EndReason says why the Run ended; empty while it is in progress.
 	EndReason EndReason
+	// EndDetail tells more about EndReason, for example which Threshold
+	// aborted the Run; often empty.
+	EndDetail string
+	// Verdict is the conclusion of the Run: passed when it completed and
+	// every Threshold of every Stage was met, failed otherwise, undecided
+	// while it is in progress.
+	Verdict Verdict
 	// Events are the events of the Run in the order they happened. The
 	// "segment finalized" events go to outputs only: their content is in
 	// Stages.
@@ -57,6 +64,9 @@ const (
 	EndCompleted EndReason = "completed"
 	// EndAborted means the Run was stopped before it completed.
 	EndAborted EndReason = "aborted"
+	// EndThresholdFailed means a Threshold set to AbortOnFail was not met
+	// and aborted the Run; EndDetail says which.
+	EndThresholdFailed EndReason = "threshold failed"
 )
 
 // StageReport is the part of a Report about one Stage.
@@ -79,6 +89,10 @@ type StageReport struct {
 	// from; nil until the Steady part starts, and for good if the Stage
 	// ended during its Ramp.
 	Steady *SegmentReport
+	// Thresholds has the verdict of every Threshold that applies to the
+	// Stage, those of the Plan first. They are judged once the Steady
+	// segment is final, and undecided until then.
+	Thresholds []ThresholdResult
 }
 
 // Phase tells the Ramp and the Steady segment of a Stage apart.
