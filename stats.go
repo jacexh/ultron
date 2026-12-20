@@ -2,6 +2,7 @@ package ultron
 
 import (
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -338,30 +339,48 @@ func (sh *statsShard) inflightDone(seg segmentKey) {
 // idle reports whether no Attack of seg is in progress. Combined with a drain
 // that follows it, it guarantees the drain holds every Result of seg.
 func (s *shardedStats) idle(seg segmentKey) bool {
-	for _, sh := range s.shards {
-		sh.mu.Lock()
-		n := sh.inflightOf(seg)
-		sh.mu.Unlock()
-		if n > 0 {
-			return false
-		}
-	}
-	return true
+	busy := make([]bool, len(s.shards))
+	s.locked(func(i int, sh *statsShard) {
+		busy[i] = sh.inflightOf(seg) > 0
+	})
+	return !slices.Contains(busy, true)
 }
 
 // drain takes everything recorded since the previous drain, leaving the
 // shards empty.
 func (s *shardedStats) drain() (statsSet, lagStats) {
-	out := statsSet{}
-	var lag lagStats
-	for _, sh := range s.shards {
-		sh.mu.Lock()
-		set, l := sh.set, sh.lag
+	sets := make([]statsSet, len(s.shards))
+	lags := make([]lagStats, len(s.shards))
+	s.locked(func(i int, sh *statsShard) {
+		sets[i], lags[i] = sh.set, sh.lag
 		sh.set, sh.lag = statsSet{}, lagStats{}
 		sh.row = nil
-		sh.mu.Unlock()
-		out.merge(set)
-		lag.merge(l)
+	})
+	out := statsSet{}
+	var lag lagStats
+	for i := range sets {
+		out.merge(sets[i])
+		lag.merge(lags[i])
 	}
 	return out, lag
+}
+
+// locked calls f on every shard while holding its lock, and returns once all
+// the calls returned. Each shard is locked from a goroutine of its own, all
+// at the same time, and released after f's result is handed back: with many
+// Virtual Users ready to run, one may be holding a lock while waiting for a
+// CPU, and so may whoever releases a lock others wait for. One after another,
+// those waits added up to seconds, and the Worker's loop lost its Controller.
+func (s *shardedStats) locked(f func(i int, sh *statsShard)) {
+	var wg sync.WaitGroup
+	wg.Add(len(s.shards))
+	for i, sh := range s.shards {
+		go func() {
+			sh.mu.Lock()
+			f(i, sh)
+			wg.Done()
+			sh.mu.Unlock()
+		}()
+	}
+	wg.Wait()
 }
