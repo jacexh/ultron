@@ -9,7 +9,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/google/uuid"
-	"github.com/jacexh/ultron/v2"
+	"github.com/jacexh/ultron/v3"
 )
 
 type (
@@ -89,9 +89,6 @@ func (pub *MQTTPublishers) Fire(ctx context.Context) error {
 	default:
 	}
 
-	ctx = ultron.AllocateStorageInContext(ctx)
-	defer ultron.ClearStorageInContext(ctx)
-
 	client, err := pub.pool.Get()
 	if err != nil {
 		return err
@@ -137,9 +134,6 @@ func (sub *MQTTSubscribers) Fire(ctx context.Context) error {
 		return ctx.Err()
 	default:
 	}
-
-	ctx = ultron.AllocateStorageInContext(ctx)
-	defer ultron.ClearStorageInContext(ctx)
 
 	client, err := sub.pool.Get()
 	if err != nil {
