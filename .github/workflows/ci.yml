@@ -1,40 +1,53 @@
 name: Ultron CI
+# A merged pull request is tested and released once, by the push to master it
+# creates. Pull request runs test the change only.
 on:
   push:
     branches:
       - master
-      - feat/**
-    tags:
-      - v**
   pull_request:
+    branches:
+      - master
+
+# Tests read the repository only; the release jobs alone push tags.
+permissions:
+  contents: read
+
+# A new push to a pull request supersedes its running checks. Master runs
+# queue one at a time, so two releases never pick the same tag.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
       - name: Build
         run: make build
       - name: Vet
         run: make vet
-      - name: Module versions
-        run: make versions
+      - name: Each module is tidy on its own
+        run: make tidy-check
       - name: Test
         run: make test
       - name: Code Coverage Report
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           files: coverage.txt
           flags: unittest
           fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: web/package.json
@@ -50,3 +63,61 @@ jobs:
           make web
           git status --porcelain internal/webui/dist
           test -z "$(git status --porcelain internal/webui/dist)"
+
+  # Releases a merged pull request: the core is tagged with the next version,
+  # chosen by the name of the branch that was merged (see docs/release.md).
+  # Direct pushes to master are tested, not released.
+  auto_release:
+    needs: [test, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    if: ${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Merge pull request ') }}
+    outputs:
+      new_tag: ${{ steps.autotag.outputs.new_tag }}
+    steps:
+      - name: Check out the merge commit
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # The module path ends in /v3, so only v3.x.y is a version of it. The
+      # action bumps the highest tag there is: it must be a v3 one, and the
+      # bump must not be a major one.
+      - name: The next tag is a v3 version
+        id: guard
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          branch=$(printf '%s\n' "$MESSAGE" | sed -n '1s|^Merge pull request #[0-9]* from [^/]*/||p')
+          if [ -z "$(git tag --list 'v3.*')" ]; then
+            echo "::notice::No v3 tag yet: push v3.0.0 by hand to start releasing automatically."
+          elif [[ $branch =~ ^(breaking|major)[/-] ]]; then
+            echo "::warning::Branch $branch asks for a major version, which the /v3 module path cannot take: not released."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Auto Tag
+        id: autotag
+        if: ${{ steps.guard.outputs.release == 'true' }}
+        uses: jacexh/action-autotag@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          default_bump: patch
+      - name: Create GitHub Release
+        if: ${{ steps.autotag.outputs.new_tag != '' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.autotag.outputs.new_tag }}
+          name: ${{ steps.autotag.outputs.new_tag }}
+          generate_release_notes: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  auto_release_sub_packages:
+    needs: auto_release
+    permissions:
+      contents: write
+    if: ${{ needs.auto_release.outputs.new_tag != '' }}
+    uses: ./.github/workflows/release-packages.yml
+    with:
+      root_tag: ${{ needs.auto_release.outputs.new_tag }}

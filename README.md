@@ -368,7 +368,8 @@ Attacks per second. The method, the machine and every combination are in
 
 ## Modules
 
-All modules are released together, under the same version as the core.
+Each module has its own tags: a sub-module gets a new version when it
+changed, numbered like the core release it came with.
 
 Module | Description
 :--- | :---

@@ -20,7 +20,8 @@ in particular; the vocabulary is in [GLOSSARY.md](../GLOSSARY.md).
 | `github.com/wosai/ultron/handler/influxdbv1/v2` | `github.com/jacexh/ultron/handler/influxdbv1/v3`, rewritten as an Output |
 | `cmd/ultron` (the stock master) | removed: write a `main` (see [`example/controller`](../example/controller)) |
 
-All v3 modules are released together, under the same version number. v2
+A v3 sub-module gets a new version when it changed, numbered like the core
+release it came with (see [Releasing](release.md)). v2
 is no longer developed: its code stays at the `v2.x` tags, the last being
 `v2.5.8`.
 
