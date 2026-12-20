@@ -8,7 +8,7 @@
 
 import type { AttackerPoint, Distribution, Plan, Report, RunEvent, RunState, StageReport, ThresholdResult, ThresholdSpec, TimePoint, Verdict } from '../api/types'
 import { type CurveStage, layout, standInLength } from './curve'
-import { count, isSet, latency, level, list, percent, quantileName, rate, span, timeOfDay } from './format'
+import { count, isSet, level, list, percent, quantileName, rate, responseTime, span, timeOfDay } from './format'
 
 const ms = (iso: string) => Date.parse(iso)
 
@@ -29,7 +29,7 @@ export function thresholdText(t: ThresholdSpec): string {
   const who = t.Attacker ? `${t.Attacker} ` : ''
   switch (t.Kind) {
     case 'quantile':
-      return `${who}${quantileName(t.Quantile)} at most ${latency(t.Duration)}`
+      return `${who}${quantileName(t.Quantile)} at most ${responseTime(t.Duration)}`
     case 'failure_ratio':
       return capitalize(`${who}failure ratio at most ${pct(t.Value)}`)
     case 'throughput':
@@ -122,7 +122,7 @@ export interface Row {
 }
 
 /** Response Time under the Open Model, Service Time under the Closed one. */
-const latencies = (a: { ResponseTime: Distribution | null; ServiceTime: Distribution | null }) => a.ResponseTime ?? a.ServiceTime
+const responseTimes = (a: { ResponseTime: Distribution | null; ServiceTime: Distribution | null }) => a.ResponseTime ?? a.ServiceTime
 
 function distRow(d: Distribution | null | undefined) {
   return { p50: quantile(d?.Quantiles, 0.5), p95: quantile(d?.Quantiles, 0.95), p99: quantile(d?.Quantiles, 0.99), max: d && d.Count > 0 ? d.Max : undefined }
@@ -130,7 +130,7 @@ function distRow(d: Distribution | null | undefined) {
 
 function segmentRows(st: StageReport): Row[] {
   return (st.Steady?.Attackers ?? []).flatMap((a) => [
-    { name: a.Name, step: false, attacks: a.Attacks, failureRatio: a.FailureRatio, throughput: a.Throughput, ...distRow(latencies(a)) },
+    { name: a.Name, step: false, attacks: a.Attacks, failureRatio: a.FailureRatio, throughput: a.Throughput, ...distRow(responseTimes(a)) },
     ...(a.Steps ?? []).map((s) => ({ name: s.Name, step: true, attacks: s.Count, ...distRow(s.ServiceTime) })),
   ])
 }
