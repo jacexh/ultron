@@ -324,9 +324,9 @@ func (sc *attackScope) setOutcome(elapsed time.Duration, err error, category str
 	}
 }
 
-// flush adds the closed Attack to set under segment seg.
-func (sc *attackScope) flush(set statsSet, seg segmentKey) {
-	st := set.get(statKey{segment: seg, attacker: sc.attacker})
+// flush adds the closed Attack to sh under segment seg.
+func (sc *attackScope) flush(sh *statsShard, seg segmentKey) {
+	st := sh.rowOf(statKey{segment: seg, attacker: sc.attacker})
 	if sc.skipped {
 		st.skipped++
 		return
@@ -343,7 +343,7 @@ func (sc *attackScope) flush(set statsSet, seg segmentKey) {
 		}
 	}
 	for _, s := range sc.steps {
-		set.get(statKey{segment: seg, attacker: sc.attacker, step: s.name}).record(s.d, s.failed)
+		sh.set.get(statKey{segment: seg, attacker: sc.attacker, step: s.name}).record(s.d, s.failed)
 	}
 }
 

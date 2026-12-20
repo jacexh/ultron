@@ -180,10 +180,48 @@ type shardedStats struct {
 }
 
 type statsShard struct {
-	mu       sync.Mutex
-	set      statsSet
+	mu  sync.Mutex
+	set statsSet
+	// rowKey and row cache the row of set the last Attack went to: most
+	// Attacks of a shard go to the same one.
+	rowKey statKey
+	row    *attackStats
+	// hot is the segment the last Attacks started in and hotN how many of
+	// them are in progress; inflight counts those of the other segments,
+	// keeping an entry at zero rather than inserting it again.
+	hot      segmentKey
+	hotN     int
 	inflight map[segmentKey]int
 	lag      lagStats
+}
+
+// rowOf returns the row of set under k, which has no Step.
+func (sh *statsShard) rowOf(k statKey) *attackStats {
+	if sh.row == nil || sh.rowKey != k {
+		sh.rowKey, sh.row = k, sh.set.get(k)
+	}
+	return sh.row
+}
+
+// addInflight adds d to the number of Attacks of seg in progress.
+func (sh *statsShard) addInflight(seg segmentKey, d int) {
+	switch {
+	case seg == sh.hot:
+		sh.hotN += d
+	case sh.hotN == 0:
+		// Nothing of the hot segment is in progress: seg takes its place.
+		sh.hot, sh.hotN = seg, sh.inflight[seg]+d
+		delete(sh.inflight, seg)
+	default:
+		sh.inflight[seg] += d
+	}
+}
+
+func (sh *statsShard) inflightOf(seg segmentKey) int {
+	if seg == sh.hot {
+		return sh.hotN
+	}
+	return sh.inflight[seg]
 }
 
 // lagStats aggregates the Start Lag of the Open Model Attacks of a report
@@ -236,7 +274,7 @@ func (sh *statsShard) begin(current *atomic.Pointer[segment]) *segment {
 	defer sh.mu.Unlock()
 	seg := current.Load()
 	if seg != nil {
-		sh.inflight[seg.key]++
+		sh.addInflight(seg.key, 1)
 	}
 	return seg
 }
@@ -244,18 +282,18 @@ func (sh *statsShard) begin(current *atomic.Pointer[segment]) *segment {
 // beginIn marks the start of an Attack in seg.
 func (sh *statsShard) beginIn(seg segmentKey) {
 	sh.mu.Lock()
-	sh.inflight[seg]++
+	sh.addInflight(seg, 1)
 	sh.mu.Unlock()
 }
 
-// flushOpen adds the closed Open Model Attack to set under segment seg,
+// flushOpen adds the closed Open Model Attack to sh under segment seg,
 // with its Response Time: the Start Lag plus the Service Time.
-func (sc *attackScope) flushOpen(set statsSet, seg segmentKey, lag time.Duration) {
-	sc.flush(set, seg)
+func (sc *attackScope) flushOpen(sh *statsShard, seg segmentKey, lag time.Duration) {
+	sc.flush(sh, seg)
 	if sc.skipped {
 		return
 	}
-	st := set.get(statKey{segment: seg, attacker: sc.attacker})
+	st := sh.rowOf(statKey{segment: seg, attacker: sc.attacker})
 	if st.response == nil {
 		st.response = newDistribution()
 	}
@@ -269,7 +307,7 @@ func (sc *attackScope) flushOpen(set statsSet, seg segmentKey, lag time.Duration
 // and its Start Lag.
 func (sh *statsShard) finishOpen(seg segmentKey, sc *attackScope, lag time.Duration) {
 	sh.mu.Lock()
-	sc.flushOpen(sh.set, seg, lag)
+	sc.flushOpen(sh, seg, lag)
 	sh.lag.add(lag)
 	sh.inflightDone(seg)
 	sh.mu.Unlock()
@@ -279,7 +317,7 @@ func (sh *statsShard) finishOpen(seg segmentKey, sc *attackScope, lag time.Durat
 // counts as cancelled and nowhere else, and is no longer in progress.
 func (sh *statsShard) cancel(k statKey) {
 	sh.mu.Lock()
-	sh.set.get(k).cancelled++
+	sh.rowOf(k).cancelled++
 	sh.inflightDone(k.segment)
 	sh.mu.Unlock()
 }
@@ -288,16 +326,13 @@ func (sh *statsShard) cancel(k statKey) {
 // what the Attack recorded into its scope.
 func (sh *statsShard) finish(seg segmentKey, sc *attackScope) {
 	sh.mu.Lock()
-	sc.flush(sh.set, seg)
+	sc.flush(sh, seg)
 	sh.inflightDone(seg)
 	sh.mu.Unlock()
 }
 
-// inflightDone ends an Attack of seg. The entry stays when it drops to zero:
-// a Worker has only a few segments, and deleting it would make the next
-// Attack insert it again.
 func (sh *statsShard) inflightDone(seg segmentKey) {
-	sh.inflight[seg]--
+	sh.addInflight(seg, -1)
 }
 
 // idle reports whether no Attack of seg is in progress. Combined with a drain
@@ -305,7 +340,7 @@ func (sh *statsShard) inflightDone(seg segmentKey) {
 func (s *shardedStats) idle(seg segmentKey) bool {
 	for _, sh := range s.shards {
 		sh.mu.Lock()
-		n := sh.inflight[seg]
+		n := sh.inflightOf(seg)
 		sh.mu.Unlock()
 		if n > 0 {
 			return false
@@ -323,6 +358,7 @@ func (s *shardedStats) drain() (statsSet, lagStats) {
 		sh.mu.Lock()
 		set, l := sh.set, sh.lag
 		sh.set, sh.lag = statsSet{}, lagStats{}
+		sh.row = nil
 		sh.mu.Unlock()
 		out.merge(set)
 		lag.merge(l)
