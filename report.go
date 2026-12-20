@@ -350,6 +350,28 @@ func rowOf(name string, st *attackStats, steps map[string]*attackStats, seconds 
 	return row
 }
 
+// setQuantiles tells every distribution of the row which quantiles the Run
+// was configured with.
+func (row *AttackerReport) setQuantiles(qs []float64) {
+	for _, d := range []*Distribution{row.ServiceTime, row.FailureServiceTime} {
+		if d != nil {
+			d.quantiles = qs
+		}
+	}
+	for _, s := range row.Steps {
+		for _, d := range []*Distribution{s.ServiceTime, s.FailureServiceTime} {
+			if d != nil {
+				d.quantiles = qs
+			}
+		}
+	}
+	for _, m := range row.Metrics {
+		if m.Values != nil {
+			m.Values.quantiles = qs
+		}
+	}
+}
+
 // sortedNames returns the keys of m by name, with OtherName last.
 func sortedNames[V any](m map[string]V) []string {
 	names := make([]string, 0, len(m))

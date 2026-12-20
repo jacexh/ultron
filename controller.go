@@ -537,7 +537,9 @@ func (r *runState) rows(set statsSet, seconds float64) []AttackerReport {
 	steps := stepsByAttacker(set)
 	rows := make([]AttackerReport, 0, len(r.mix))
 	for _, name := range r.mix {
-		rows = append(rows, rowOf(name, set.get(statKey{attacker: name}), steps[name], seconds))
+		row := rowOf(name, set.get(statKey{attacker: name}), steps[name], seconds)
+		row.setQuantiles(r.quantiles)
+		rows = append(rows, row)
 	}
 	return rows
 }

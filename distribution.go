@@ -24,6 +24,9 @@ type Distribution struct {
 	count    uint64
 	sum      time.Duration
 	min, max time.Duration
+	// quantiles are those the Run was configured with: the ones its JSON
+	// encoding and the built-in outputs give.
+	quantiles []float64
 }
 
 var durationMapping = func() mapping.IndexMapping {
@@ -120,6 +123,8 @@ type ValueDistribution struct {
 	count    uint64
 	sum      float64
 	min, max float64
+	// quantiles: see Distribution.
+	quantiles []float64
 }
 
 func newValueDistribution() *ValueDistribution {
@@ -194,4 +199,21 @@ func (d *ValueDistribution) Quantile(q float64) float64 {
 		return 0
 	}
 	return v
+}
+
+// reportQuantiles returns the quantiles to give for d: those of the Run, or
+// the default ones.
+func (d *Distribution) reportQuantiles() []float64 {
+	if d.quantiles != nil {
+		return d.quantiles
+	}
+	return defaultQuantiles
+}
+
+// reportQuantiles: see Distribution.reportQuantiles.
+func (d *ValueDistribution) reportQuantiles() []float64 {
+	if d.quantiles != nil {
+		return d.quantiles
+	}
+	return defaultQuantiles
 }
