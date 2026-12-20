@@ -3,6 +3,10 @@ package ultron_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -81,6 +85,315 @@ func TestStepsHaveTheirOwnRowsUnderTheirAttacker(t *testing.T) {
 			if want := (i+1)%2 == 0; (err == errDeclined) != want || (err != nil && err != errDeclined) {
 				t.Errorf("Step returned %v for Attack %d", err, i+1)
 			}
+		}
+	})
+}
+
+func TestSleepTimeCountsNeitherTowardsTheAttackNorItsSteps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Each Attack: Step "a" works 100ms and sleeps 1s through
+		// ultron.Sleep; then the Attack sleeps 500ms more through
+		// ultron.Sleep and 50ms through time.Sleep, which does count.
+		mix := mixOf(newAttacker("journey", func(ctx context.Context) error {
+			_ = ultron.Step(ctx, "a", func(ctx context.Context) error {
+				time.Sleep(100 * time.Millisecond)
+				return ultron.Sleep(ctx, time.Second)
+			})
+			if err := ultron.Sleep(ctx, 500*time.Millisecond); err != nil {
+				return err
+			}
+			time.Sleep(50 * time.Millisecond)
+			return nil
+		}))
+		// Each Attack takes 1.65s of wall time: 3 in 4s.
+		report := runLocal(t, closedPlan(1, 4*time.Second), mix)
+
+		row := segmentRow(t, report.Stages[0].Steady, "journey")
+		if row.Attacks != 3 {
+			t.Fatalf("Attacks = %d, want 3", row.Attacks)
+		}
+		if got := row.ServiceTime.Max(); got != 150*time.Millisecond {
+			t.Errorf("Attack Service Time = %v, want 150ms", got)
+		}
+		if got := stepRow(t, row, "a").ServiceTime.Max(); got != 100*time.Millisecond {
+			t.Errorf("Step Service Time = %v, want 100ms", got)
+		}
+	})
+}
+
+func TestStepNamesBeyondTheLimitAreCountedAsOtherWithOneWarning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Every Attack runs 103 distinct Steps; the default limit is 100.
+		mix := mixOf(newAttacker("many", func(ctx context.Context) error {
+			for i := range 103 {
+				_ = ultron.Step(ctx, fmt.Sprintf("s%03d", i), func(context.Context) error { return nil })
+			}
+			time.Sleep(time.Second)
+			return nil
+		}))
+		rec := &recorder{}
+		report := runLocal(t, closedPlan(1, 2500*time.Millisecond), mix, ultron.WithOutput(rec))
+
+		row := segmentRow(t, report.Stages[0].Steady, "many")
+		if len(row.Steps) != 101 {
+			t.Fatalf("%d Step rows, want 100 plus %q", len(row.Steps), ultron.OtherName)
+		}
+		if last := row.Steps[100]; last.Name != ultron.OtherName || last.Count != 3*3 {
+			t.Errorf("last Step row = %s with Count %d, want %s with 9 (3 names × 3 Attacks)", last.Name, last.Count, ultron.OtherName)
+		}
+		if s := stepRow(t, row, "s099"); s.Count != 3 {
+			t.Errorf("s099 Count = %d, want 3", s.Count)
+		}
+		warnings := warningsAbout(report, "Step names")
+		if len(warnings) != 1 || !strings.Contains(warnings[0].Message, `"many"`) {
+			t.Errorf("warnings about Step names = %+v, want one naming the Attacker", warnings)
+		}
+	})
+}
+
+// warningsAbout returns the warnings of report whose message contains s.
+func warningsAbout(report *ultron.Report, s string) []ultron.Event {
+	var out []ultron.Event
+	for _, e := range report.Events {
+		if e.Kind == ultron.EventWarning && strings.Contains(e.Message, s) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+type session struct {
+	vu      int
+	created int
+	closed  *atomic.Int32
+}
+
+func (s *session) Close() error {
+	s.closed.Add(1)
+	return nil
+}
+
+func TestStateIsCreatedOncePerVirtualUserAndKeptAcrossStages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Two Virtual Users over two Stages. Creating the state takes 5s,
+		// which does not count towards the Attack, and fails the first time
+		// for Virtual User 0, which makes that Attack a Failure.
+		var inits, closed atomic.Int32
+		failedOnce := false
+		var seen sync.Map // *session → Virtual User index
+		mix := mixOf(newAttacker("a", func(ctx context.Context) error {
+			vu, _ := ultron.VirtualUserIndex(ctx)
+			sess, err := ultron.State(ctx, func(ctx context.Context) (*session, error) {
+				time.Sleep(5 * time.Second)
+				if vu == 0 && !failedOnce {
+					failedOnce = true
+					return nil, errors.New("login failed")
+				}
+				return &session{vu: vu, created: int(inits.Add(1)), closed: &closed}, nil
+			})
+			if err != nil {
+				time.Sleep(time.Second)
+				return err
+			}
+			if prev, ok := seen.LoadOrStore(sess, vu); ok && prev != vu {
+				t.Errorf("Virtual Users %d and %d share a state", prev, vu)
+			}
+			if sess.vu != vu {
+				t.Errorf("Virtual User %d got the state of %d", vu, sess.vu)
+			}
+			time.Sleep(time.Second)
+			return nil
+		}))
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2}, Exit: ultron.ExitAfter(10 * time.Second)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2}, Exit: ultron.ExitAfter(10 * time.Second)},
+		)
+		report := runLocal(t, plan, mix)
+
+		if got := inits.Load(); got != 2 {
+			t.Errorf("states created = %d, want 2 (one per Virtual User)", got)
+		}
+		row := attackerRow(t, report, "a")
+		if row.Failures != 1 {
+			t.Errorf("Failures = %d, want 1 (the failed init)", row.Failures)
+		}
+		if got := row.ServiceTime.Max(); got != time.Second {
+			t.Errorf("max Service Time = %v, want 1s: creating the state does not count", got)
+		}
+		if got := row.FailureServiceTime.Max(); got != time.Second {
+			t.Errorf("Service Time of the failed init = %v, want 1s", got)
+		}
+		if got := closed.Load(); got != 2 {
+			t.Errorf("states closed after the Run = %d, want 2", got)
+		}
+	})
+}
+
+// slowSession takes a minute to close and records into the Attack it was
+// created in while closing.
+type slowSession struct {
+	ctx    context.Context
+	closed *atomic.Int32
+}
+
+func (s *slowSession) Close() error {
+	ultron.Count(s.ctx, "closing", 1)
+	_ = ultron.Step(s.ctx, "logout", func(context.Context) error { return nil })
+	time.Sleep(time.Minute)
+	s.closed.Add(1)
+	return nil
+}
+
+func TestClosingStatesIsWaitedForAtMostTheCleanupTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var closed atomic.Int32
+		mix := mixOf(newAttacker("a", func(ctx context.Context) error {
+			if _, err := ultron.State(ctx, func(ctx context.Context) (*slowSession, error) {
+				return &slowSession{ctx: ctx, closed: &closed}, nil
+			}); err != nil {
+				return err
+			}
+			time.Sleep(time.Second)
+			return nil
+		}))
+		start := time.Now()
+		report := runLocal(t, closedPlan(3, 1500*time.Millisecond), mix, ultron.WithCleanupTimeout(4*time.Second))
+
+		// The last Attacks complete at 2s; the Worker gives the states 4s.
+		if got := time.Since(start); got != 6*time.Second {
+			t.Errorf("Run returned after %v, want 6s", got)
+		}
+		if got := closed.Load(); got != 0 {
+			t.Errorf("%d states finished closing before Run returned, want 0", got)
+		}
+		row := attackerRow(t, report, "a")
+		if len(row.Steps) != 0 || len(row.Metrics) != 0 {
+			t.Errorf("what Close recorded was counted: Steps %+v, Metrics %+v", row.Steps, row.Metrics)
+		}
+		// Let the abandoned Close calls end before the bubble does.
+		time.Sleep(time.Minute)
+		if got := closed.Load(); got != 3 {
+			t.Errorf("%d states finished closing in the end, want 3", got)
+		}
+	})
+}
+
+func TestStatesAreClosedWhenTheRunIsStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var closed atomic.Int32
+		mix := mixOf(newAttacker("a", func(ctx context.Context) error {
+			if _, err := ultron.State(ctx, func(ctx context.Context) (*session, error) {
+				return &session{closed: &closed}, nil
+			}); err != nil {
+				return err
+			}
+			time.Sleep(time.Second)
+			return nil
+		}))
+		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer cancel()
+		_, err := ultron.Run(ctx, closedPlan(4, 10*time.Second), ultron.WithMix(mix))
+		if err == nil {
+			t.Fatal("Run returned no error, want the cause of the stop")
+		}
+		if got := closed.Load(); got != 4 {
+			t.Errorf("states closed = %d, want 4", got)
+		}
+	})
+}
+
+func TestAttacksKnowTheirWorkerAndVirtualUserIndexes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		vus := map[int]bool{}
+		mix := mixOf(newAttacker("a", func(ctx context.Context) error {
+			w, okW := ultron.WorkerIndex(ctx)
+			vu, okV := ultron.VirtualUserIndex(ctx)
+			if !okW || !okV || w != 0 {
+				t.Errorf("WorkerIndex, VirtualUserIndex = %d %v, %d %v; want 0 true, n true", w, okW, vu, okV)
+			}
+			mu.Lock()
+			vus[vu] = true
+			mu.Unlock()
+			time.Sleep(time.Second)
+			return nil
+		}))
+		runLocal(t, closedPlan(3, 2*time.Second), mix)
+		if len(vus) != 3 || !vus[0] || !vus[1] || !vus[2] {
+			t.Errorf("Virtual User indexes = %v, want 0, 1, 2", vus)
+		}
+		if _, ok := ultron.WorkerIndex(t.Context()); ok {
+			t.Error("WorkerIndex outside an Attack reported ok")
+		}
+	})
+}
+
+func TestSkippedAttacksAreCountedOnlyAsSkippedAndStillThink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// One Virtual User, Think Time 1s, every Attack takes 1s and every
+		// second one skips, after recording a Step and a metric. Attacks
+		// start at 0, 2, 4 and 6s in a 7.5s Stage.
+		n := 0
+		mix := mixOf(newAttacker("a", func(ctx context.Context) error {
+			n++
+			_ = ultron.Step(ctx, "s", sleeping(time.Second))
+			ultron.Count(ctx, "c", 1)
+			if n%2 == 0 {
+				return ultron.ErrSkip
+			}
+			return nil
+		}))
+		plan := planOf(ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1, ThinkTime: time.Second}, Exit: ultron.ExitAfter(7500 * time.Millisecond)})
+		report := runLocal(t, plan, mix)
+
+		seg := report.Stages[0].Steady
+		row := segmentRow(t, seg, "a")
+		if row.Attacks != 2 || row.Failures != 0 || row.Skipped != 2 {
+			t.Errorf("Attacks, Failures, Skipped = %d, %d, %d; want 2, 0, 2", row.Attacks, row.Failures, row.Skipped)
+		}
+		if seg.Total.Skipped != 2 || report.Total.Skipped != 2 || report.Total.Attacks != 2 {
+			t.Errorf("segment, Run Skipped = %d, %d; Run Attacks %d; want 2, 2, 2", seg.Total.Skipped, report.Total.Skipped, report.Total.Attacks)
+		}
+		if s := stepRow(t, row, "s"); s.Count != 2 {
+			t.Errorf("Step Count = %d, want 2: a skipped Attack's Steps are not counted", s.Count)
+		}
+		if len(row.Metrics) != 1 || row.Metrics[0].Total != 2 {
+			t.Errorf("Metrics = %+v, want c with Total 2", row.Metrics)
+		}
+	})
+}
+
+func TestSuccessesAndFailuresHaveSeparateDistributions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := 0
+		mix := mixOf(newAttacker("a", func(context.Context) error {
+			n++
+			if n%2 == 0 {
+				time.Sleep(3 * time.Second)
+				return errors.New("slow failure")
+			}
+			time.Sleep(time.Second)
+			return nil
+		}))
+		report := runLocal(t, closedPlan(1, 15*time.Second), mix)
+
+		row := attackerRow(t, report, "a")
+		if row.Attacks != 8 || row.Failures != 4 {
+			t.Fatalf("Attacks, Failures = %d, %d, want 8, 4", row.Attacks, row.Failures)
+		}
+		if row.ServiceTime.Count() != 4 || row.ServiceTime.Max() != time.Second {
+			t.Errorf("ServiceTime count %d, max %v; want 4, 1s", row.ServiceTime.Count(), row.ServiceTime.Max())
+		}
+		assertNear(t, "ServiceTime p99", row.ServiceTime.Quantile(0.99), time.Second, 0.01)
+		if f := row.FailureServiceTime; f == nil || f.Count() != 4 || f.Min() != 3*time.Second || f.Max() != 3*time.Second {
+			t.Errorf("FailureServiceTime = %+v, want 4 values of 3s", f)
+		}
+		var pointMax time.Duration
+		for _, p := range report.TimeSeries {
+			pointMax = max(pointMax, p.Attackers[0].Max)
+		}
+		if pointMax != time.Second {
+			t.Errorf("largest time point Max = %v, want 1s: it follows the successful Attacks", pointMax)
 		}
 	})
 }
