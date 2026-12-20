@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "heroui-react": {
+      "commit": "d2fc26449ee511a2aa83912621902193a0d64e17",
+      "computedHash": "92d0ba29cb5e866f9174f780a452d874ed8ec890c594772664ba38ce1e61c505",
+      "skillPath": "skills/heroui-react/SKILL.md",
+      "source": "heroui-inc/heroui",
+      "sourceType": "github"
+    },
+    "heroui-theming": {
+      "commit": "d2fc26449ee511a2aa83912621902193a0d64e17",
+      "computedHash": "21366e2a4c287d5f6e9991238d43c85cb18987fc649528fbbe60144f1579ea48",
+      "skillPath": "skills/heroui-theming/SKILL.md",
+      "source": "heroui-inc/heroui",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

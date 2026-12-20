@@ -70,3 +70,6 @@ screenshot
 
 build
 go.work.sum
+# Claude Code local state
+.claude/settings.local.json
+.claude/worktrees/
