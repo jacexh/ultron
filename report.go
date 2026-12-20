@@ -30,6 +30,10 @@ type Report struct {
 	// every Threshold of every Stage was met, failed otherwise, undecided
 	// while it is in progress.
 	Verdict Verdict
+	// Workers are the Workers that took part in the Run, in the order they
+	// joined, including those that left. The figures are not split by
+	// Worker.
+	Workers []WorkerStatus
 	// Events are the events of the Run in the order they happened. The
 	// "segment finalized" events go to outputs only: their content is in
 	// Stages.
@@ -64,10 +68,37 @@ const (
 	EndCompleted EndReason = "completed"
 	// EndAborted means the Run was stopped before it completed.
 	EndAborted EndReason = "aborted"
+	// EndTooFewWorkers means fewer Workers were online than the minimum
+	// (see WithMinWorkers), so the Run was aborted; EndDetail gives the
+	// numbers.
+	EndTooFewWorkers EndReason = "too few workers"
 	// EndThresholdFailed means a Threshold set to AbortOnFail was not met
 	// and aborted the Run; EndDetail says which.
 	EndThresholdFailed EndReason = "threshold failed"
 )
+
+// WorkerStatus describes a Worker that took part in a Run.
+type WorkerStatus struct {
+	// Index identifies the Worker: the Controller numbers Workers from 0
+	// in the order they register and never reuses a number. A Worker that
+	// reconnects is a new Worker with a new index. See WorkerIndex.
+	Index int
+	// Name is the display name of the Worker (see WithWorkerName).
+	Name string
+	// Version is the ultron version the Worker runs.
+	Version string
+	// JoinTime is when the Worker joined the Run: its start for the
+	// Workers online then.
+	JoinTime time.Time
+	// LeaveTime is when the Worker left the Run; zero while it is online.
+	// What it reported before is kept.
+	LeaveTime time.Time
+	// VirtualUsers is the number of Virtual Users the Worker had busy with
+	// the load, as of its latest report.
+	VirtualUsers int
+	// StartLag is the longest Start Lag of the Worker's latest report.
+	StartLag time.Duration
+}
 
 // StageReport is the part of a Report about one Stage.
 type StageReport struct {
@@ -127,8 +158,13 @@ type SegmentReport struct {
 	StartTime time.Time
 	EndTime   time.Time
 	// Final means every Worker reported that no more data follows for the
-	// segment: its figures will not change.
+	// segment, or the Controller stopped waiting for them: its figures will
+	// not change.
 	Final bool
+	// MissingWorkers are the indexes of the Workers that had not finished
+	// the segment when the Controller stopped waiting for them (see
+	// WithFinalizeTimeout); their later data is not counted.
+	MissingWorkers []int
 	// Total adds up the Attackers.
 	Total TotalReport
 	// Attackers has one row per Attacker of the Mix, in Mix order.
@@ -294,6 +330,10 @@ type TimePoint struct {
 	Stage int
 	// Workers is the number of Workers online when the point was cut.
 	Workers int
+	// Level is the target level of the load when the point was cut, along
+	// the running Stage's Ramp: a Concurrency under the Closed Model, an
+	// Arrival Rate under the Open one; 0 once the Run ended.
+	Level float64
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerPoint
 	// StartLag is the Start Lag of the Open Model Attacks that started

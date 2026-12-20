@@ -70,7 +70,7 @@ func (k EventKind) MarshalText() ([]byte, error) { return []byte(k.String()), ni
 
 // UnmarshalText reads what MarshalText wrote.
 func (k *EventKind) UnmarshalText(b []byte) error {
-	return unmarshalEnum(b, k, "EventKind", EventWarning, EventSegmentFinalized)
+	return unmarshalEnum(b, k, "EventKind", EventWarning, EventSegmentFinalized, EventWorkerJoined, EventWorkerLeft, EventRebalanced)
 }
 
 // MarshalText makes a MetricKind a word in JSON.

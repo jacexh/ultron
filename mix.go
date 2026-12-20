@@ -1,6 +1,8 @@
 package ultron
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 )
@@ -58,6 +60,16 @@ func (m *Mix) names() []string {
 		out = append(out, e.name)
 	}
 	return out
+}
+
+// fingerprint summarizes the Attacker names and weights of the Mix, in
+// order: every Worker of a Run must have the same.
+func (m *Mix) fingerprint() string {
+	h := sha256.New()
+	for _, e := range m.entries {
+		fmt.Fprintf(h, "%q:%d\n", e.name, e.weight)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 // sequence lays the Attackers out in one weighted cycle using smooth weighted

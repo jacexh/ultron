@@ -4,46 +4,360 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
 
-// controller orchestrates a Plan over the Workers it accepts and adds up
-// their statistics into the Report.
-type controller struct {
-	plan *Plan
-	cfg  *config
+// ErrTooFewWorkers means fewer Workers were online than the minimum (see
+// WithMinWorkers): when a Run was to start, which is then refused, or while
+// it ran, which aborts it with EndTooFewWorkers.
+var ErrTooFewWorkers = errors.New("ultron: fewer Workers online than the minimum")
 
-	// mu guards state, which the run loop changes and snapshot reads, and
+// ErrWorkerWaitTimeout means the expected number of Workers (see
+// WithExpectedWorkers) did not connect in time; the Run did not start.
+var ErrWorkerWaitTimeout = errors.New("ultron: timed out waiting for the expected Workers")
+
+// errRunInProgress refuses a Run while another one is going on.
+var errRunInProgress = errors.New("ultron: a Run is already in progress")
+
+// controller accepts Workers and carries out Plans over them, one Run at a
+// time, adding up their statistics into the Report. Its state belongs to
+// the goroutine of serve; snapshot reads the Run under mu.
+type controller struct {
+	cfg *config
+
+	// mu guards state, which the loop changes and snapshot reads, and
 	// orders what is handed to the outputs.
 	mu      sync.Mutex
 	state   *runState
 	outputs *outputSet
+
+	incoming chan registered
+	inbox    chan inbound
+	requests chan *runRequest
+	loopDone chan struct{}
+
+	// Used by the loop goroutine only.
+	sessions  map[int]*session // Workers online, by index
+	nextIndex int
+	runs      uint64 // Runs started so far
+	run       *activeRun
+	waiting   *runRequest // a Run waiting for its Workers
 }
 
-// localWorker is the index of the single Worker of a Local Run.
-const localWorker = 0
+func newController(cfg *config) *controller {
+	return &controller{
+		cfg:      cfg,
+		incoming: make(chan registered),
+		inbox:    make(chan inbound),
+		requests: make(chan *runRequest),
+		loopDone: make(chan struct{}),
+		sessions: map[int]*session{},
+	}
+}
 
-// run carries out the Plan with the single Worker that connects through l.
-// When ctx ends, the Run is aborted; nodes bounds the conversation with the
-// Worker, which goes on until the Worker reported its aborted Attacks.
-func (c *controller) run(ctx, nodes context.Context, l listener) (*Report, error) {
-	conn, err := l.Accept(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
+// runRequest asks the loop to carry out a Plan.
+type runRequest struct {
+	ctx    context.Context // aborts the Run when it ends
+	plan   *Plan
+	result chan runResult
+	wait   *time.Timer // while waiting for the expected Workers
+}
 
-	first, err := conn.Recv(ctx)
-	if err != nil {
-		return nil, err
+type runResult struct {
+	report *Report
+	err    error
+}
+
+func (q *runRequest) respond(r *Report, err error) {
+	q.result <- runResult{report: r, err: err}
+}
+
+// activeRun is the Run in progress.
+type activeRun struct {
+	req         *runRequest
+	id          uint64
+	fingerprint string      // the Mix fingerprint every Worker must have
+	share       *stageShare // the whole load of the running Stage
+	ticker      *time.Ticker
+	exit        *time.Timer
+	abortWait   *time.Timer
+	finalize    *time.Timer
+	aborted     <-chan struct{} // the request's ctx until the Run is aborted
+	stopping    bool            // every Stage ended or the Run was aborted
+	err         error           // what Run returns
+}
+
+func (r *activeRun) stopTimers() {
+	r.ticker.Stop()
+	for _, t := range []*time.Timer{r.exit, r.abortWait, r.finalize} {
+		if t != nil {
+			t.Stop()
+		}
 	}
-	if first.register == nil {
-		return nil, errors.New("ultron: the Worker did not register")
+}
+
+// session is the Controller's end of the connection to one Worker.
+type session struct {
+	index    int
+	reg      *registration
+	conn     controllerConn
+	out      chan controllerMessage
+	ctx      context.Context // ends the conversation abruptly
+	cancel   context.CancelFunc
+	written  chan struct{} // closed when the writer returned
+	lastSeen time.Time
+	lastSeq  uint64
+	closed   bool
+}
+
+// sessionBuffer is how many messages may wait for a slow Worker before the
+// Controller gives up on it.
+const sessionBuffer = 256
+
+// push queues m for the Worker. It returns false when the Worker does not
+// keep up.
+func (s *session) push(m controllerMessage) bool {
+	if s.closed {
+		return false
 	}
-	params := &welcome{
-		index:           localWorker,
+	select {
+	case s.out <- m:
+		return true
+	default:
+		return false
+	}
+}
+
+type registered struct {
+	conn controllerConn
+	reg  *registration
+}
+
+// inbound is a message from a Worker, or the error that ended its stream.
+type inbound struct {
+	s   *session
+	m   workerMessage
+	err error
+}
+
+// runPlan carries out plan over the Workers of the Controller and returns
+// its Report. When ctx ends, the Run is aborted.
+func (c *controller) runPlan(ctx context.Context, plan *Plan) (*Report, error) {
+	req := &runRequest{ctx: ctx, plan: plan, result: make(chan runResult, 1)}
+	select {
+	case c.requests <- req:
+	case <-c.loopDone:
+		return nil, errors.New("ultron: the Controller stopped")
+	}
+	select {
+	case res := <-req.result:
+		return res.report, res.err
+	case <-c.loopDone:
+		return nil, errors.New("ultron: the Controller stopped")
+	}
+}
+
+// serve accepts Workers through l and serves Runs until ctx ends.
+func (c *controller) serve(ctx context.Context, l listener) {
+	defer close(c.loopDone)
+	go func() {
+		for {
+			conn, err := l.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go c.handshake(ctx, conn)
+		}
+	}()
+	hub := time.NewTicker(c.cfg.reportInterval)
+	defer hub.Stop()
+	defer c.shutdown()
+
+	for {
+		var (
+			runTick, waitC, exitC, abortWaitC, finalizeC <-chan time.Time
+			aborted, waitDone                           <-chan struct{}
+		)
+		if r := c.run; r != nil {
+			runTick, exitC, abortWaitC, finalizeC, aborted = r.ticker.C, timerC(r.exit), timerC(r.abortWait), timerC(r.finalize), r.aborted
+		}
+		if q := c.waiting; q != nil {
+			waitC, waitDone = q.wait.C, q.ctx.Done()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case reg := <-c.incoming:
+			c.admit(reg)
+		case in := <-c.inbox:
+			c.receive(in)
+		case q := <-c.requests:
+			c.request(q)
+		case now := <-hub.C:
+			c.tick(now)
+
+		case <-waitC:
+			q := c.waiting
+			c.waiting = nil
+			q.respond(nil, fmt.Errorf("%w: %d of %d Workers connected within %v", ErrWorkerWaitTimeout, len(c.sessions), c.wantWorkers(), c.cfg.workerWait))
+		case <-waitDone:
+			q := c.waiting
+			c.waiting = nil
+			q.wait.Stop()
+			q.respond(nil, context.Cause(q.ctx))
+
+		case now := <-runTick:
+			c.mu.Lock()
+			c.state.cutTimePoint(now)
+			c.mu.Unlock()
+		case <-exitC:
+			c.run.exit = nil
+			c.startStage(c.state.current+1, time.Now())
+		case <-aborted:
+			c.run.err = context.Cause(c.run.req.ctx)
+			c.abort(time.Now())
+		case now := <-abortWaitC:
+			c.end(now)
+		case now := <-finalizeC:
+			c.run.finalize = nil
+			c.mu.Lock()
+			c.state.forceFinalize(now, c.finalizeWait())
+			c.mu.Unlock()
+			c.afterSegmentsChanged(now)
+		}
+	}
+}
+
+func timerC(t *time.Timer) <-chan time.Time {
+	if t == nil {
+		return nil
+	}
+	return t.C
+}
+
+// shutdown ends the Run in progress, if any, and lets every Worker go.
+func (c *controller) shutdown() {
+	if c.run != nil {
+		c.run.err = errors.New("ultron: the Controller stopped")
+		c.end(time.Now())
+	}
+	if q := c.waiting; q != nil {
+		q.wait.Stop()
+		q.respond(nil, errors.New("ultron: the Controller stopped"))
+	}
+	// Hand over what is queued, for a while.
+	deadline := time.NewTimer(c.cfg.reportInterval)
+	defer deadline.Stop()
+	for _, s := range c.sessions {
+		s.closed = true
+		close(s.out)
+	}
+	for _, s := range c.sessions {
+		select {
+		case <-s.written:
+		case <-deadline.C:
+		}
+		s.cancel()
+	}
+}
+
+// handshake waits for a Worker's registration and hands it to the loop.
+func (c *controller) handshake(ctx context.Context, conn controllerConn) {
+	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	m, err := conn.Recv(hctx)
+	cancel()
+	if err != nil || m.register == nil {
+		conn.Close()
+		return
+	}
+	select {
+	case c.incoming <- registered{conn: conn, reg: m.register}:
+	case <-c.loopDone:
+		conn.Close()
+	}
+}
+
+// referenceFingerprint is the Mix fingerprint a Worker must have: the
+// Controller's own Mix, else the Run's, else that of the Workers online.
+func (c *controller) referenceFingerprint() string {
+	switch {
+	case c.cfg.mix != nil:
+		return c.cfg.mix.fingerprint()
+	case c.run != nil:
+		return c.run.fingerprint
+	}
+	for _, i := range c.onlineIndexes() {
+		return c.sessions[i].reg.fingerprint
+	}
+	return ""
+}
+
+// rejectReason says why a Worker cannot join, or returns "".
+func (c *controller) rejectReason(reg *registration) string {
+	if reg.protocolVersion != protocolVersion {
+		return fmt.Sprintf("protocol version %d is not supported: the Controller speaks version %d", reg.protocolVersion, protocolVersion)
+	}
+	if ref := c.referenceFingerprint(); ref != "" && reg.fingerprint != ref {
+		return fmt.Sprintf("the Mix of the Worker (fingerprint %s: %s) differs from the Mix of the Run (fingerprint %s)",
+			reg.fingerprint, attackerList(reg.attackers), ref)
+	}
+	return ""
+}
+
+func attackerList(as []attackerWeight) string {
+	parts := make([]string, 0, len(as))
+	for _, a := range as {
+		parts = append(parts, fmt.Sprintf("%s×%d", a.name, a.weight))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// admit welcomes or rejects a Worker that registered.
+func (c *controller) admit(in registered) {
+	if reason := c.rejectReason(in.reg); reason != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+			defer cancel()
+			_ = in.conn.Send(ctx, controllerMessage{reject: &rejection{reason: reason}})
+			in.conn.Close()
+		}()
+		return
+	}
+	now := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &session{
+		index: c.nextIndex, reg: in.reg, conn: in.conn, out: make(chan controllerMessage, sessionBuffer),
+		ctx: ctx, cancel: cancel, written: make(chan struct{}), lastSeen: now,
+	}
+	c.nextIndex++
+	c.sessions[s.index] = s
+	go func() {
+		defer close(s.written)
+		defer s.conn.Close()
+		for m := range s.out {
+			if err := s.conn.Send(s.ctx, m); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		for {
+			m, err := s.conn.Recv(s.ctx)
+			select {
+			case c.inbox <- inbound{s: s, m: m, err: err}:
+			case <-c.loopDone:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	s.push(controllerMessage{welcome: &welcome{
+		index:           s.index,
 		reportInterval:  c.cfg.reportInterval,
 		stepLimit:       c.cfg.stepLimit,
 		categoryLimit:   c.cfg.categoryLimit,
@@ -52,163 +366,344 @@ func (c *controller) run(ctx, nodes context.Context, l listener) (*Report, error
 		lateTolerance:   c.cfg.lateTolerance,
 		abortTimeout:    c.cfg.abortTimeout,
 		finalizeTimeout: c.cfg.finalize,
-	}
-	if err := conn.Send(ctx, controllerMessage{welcome: params}); err != nil {
-		return nil, err
-	}
+		lossTimeout:     c.cfg.lossTimeout,
+	}})
 
-	var mix []string
-	for _, a := range first.register.attackers {
-		mix = append(mix, a.name)
+	if r := c.run; r != nil && !r.stopping {
+		// A Worker joining mid-Run takes its share at once.
+		c.mu.Lock()
+		c.state.join(s.status(now), now, true)
+		c.mu.Unlock()
+		c.rebalance(now)
+	}
+	if q := c.waiting; q != nil && len(c.sessions) >= c.wantWorkers() {
+		c.waiting = nil
+		q.wait.Stop()
+		c.startRun(q)
+	}
+}
+
+func (s *session) status(now time.Time) WorkerStatus {
+	return WorkerStatus{Index: s.index, Name: s.reg.name, Version: s.reg.version, JoinTime: now}
+}
+
+// drop lets go of a Worker that left; reason says how.
+func (c *controller) drop(s *session, reason string) {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.cancel()
+	close(s.out)
+	delete(c.sessions, s.index)
+	r := c.run
+	if r == nil {
+		return
 	}
 	now := time.Now()
 	c.mu.Lock()
-	c.outputs = newOutputSet(ctx, c.cfg.outputs, c.warn)
-	defer c.outputs.cancel()
-	c.state = newRunState(c.plan, mix, c.cfg, []int{localWorker}, now)
-	c.state.onPoint = c.timePointLocked
-	c.state.onEvent = c.eventLocked
-	c.outputs.runStart(RunInfo{Plan: c.plan.name, Stages: c.plan.Stages(), StartTime: now, Labels: c.state.labels()})
+	left := c.state.leave(s.index, now, reason)
+	online := len(c.state.workers)
 	c.mu.Unlock()
-
-	nodes, stop := context.WithCancel(nodes)
-	defer stop()
-
-	ticker := time.NewTicker(c.cfg.reportInterval)
-	defer ticker.Stop()
-	var exit, abortWait *time.Timer
-	defer func() {
-		for _, t := range []*time.Timer{exit, abortWait} {
-			if t != nil {
-				t.Stop()
-			}
-		}
-	}()
-	timerC := func(t *time.Timer) <-chan time.Time {
-		if t == nil {
-			return nil
-		}
-		return t.C
+	if !left {
+		return
 	}
-
-	// startStage starts Stage i, or stops the Worker when no Stage is left.
-	startStage := func(i int, now time.Time) error {
-		if exit != nil {
-			exit.Stop()
-			exit = nil
-		}
-		c.mu.Lock()
-		share := c.state.startStage(i, now)
-		c.mu.Unlock()
-		if share == nil {
-			return conn.Send(nodes, controllerMessage{stop: &stopOrder{}})
-		}
-		if d := c.plan.stages[i].Exit.duration; d > 0 {
-			exit = time.NewTimer(d)
-		}
-		return conn.Send(nodes, controllerMessage{share: share})
-	}
-
-	if err := startStage(0, now); err != nil {
-		return nil, err
-	}
-
-	// end returns the final Report once the Run is over.
-	aborted := ctx.Done()
-	var abortErr error // what Run returns once aborted: nil when a Threshold aborted it
-	end := func(now time.Time) (*Report, error) {
-		if aborted == nil {
-			return c.finish(now, EndAborted), abortErr
-		}
-		return c.finish(now, EndCompleted), nil
-	}
-	// abort cancels the Attacks in progress and waits for the Worker to
-	// report them, for as long as it may wait for them itself plus two
-	// report periods.
-	abort := func(now time.Time) error {
-		aborted = nil
-		if exit != nil {
-			exit.Stop()
-			exit = nil
-		}
-		c.mu.Lock()
-		c.state.abort(now)
-		c.mu.Unlock()
-		if err := conn.Send(nodes, controllerMessage{stop: &stopOrder{abort: true}}); err != nil {
-			return err
-		}
-		abortWait = time.NewTimer(c.cfg.abortTimeout + 2*c.cfg.reportInterval)
-		return nil
-	}
-
-	var recvErr error
-	msgs := receive(nodes, conn, &recvErr)
-	for {
-		select {
-		case <-aborted:
-			abortErr = context.Cause(ctx)
-			if now := time.Now(); abort(now) != nil {
-				return c.finish(now, EndAborted), abortErr
-			}
-
-		case now := <-timerC(abortWait):
-			return c.finish(now, EndAborted), abortErr
-
-		case now := <-ticker.C:
+	if !r.stopping {
+		if online < c.cfg.minWorkers {
 			c.mu.Lock()
-			c.state.cutTimePoint(now)
+			c.state.endReason = EndTooFewWorkers
+			c.state.endDetail = fmt.Sprintf("%d Workers online, fewer than the minimum of %d", online, c.cfg.minWorkers)
 			c.mu.Unlock()
+			r.err = fmt.Errorf("%w: %d online, the minimum is %d", ErrTooFewWorkers, online, c.cfg.minWorkers)
+			c.abort(now)
+			return
+		}
+		c.rebalance(now)
+	}
+	c.afterSegmentsChanged(now)
+}
 
-		case <-timerC(exit):
-			exit = nil
-			if err := startStage(c.state.current+1, time.Now()); err != nil {
-				return nil, err
-			}
+// receive handles a message from a Worker.
+func (c *controller) receive(in inbound) {
+	s := in.s
+	if s.closed {
+		return
+	}
+	if in.err != nil {
+		c.drop(s, "disconnected")
+		return
+	}
+	s.lastSeen = time.Now()
+	switch {
+	case in.m.heartbeat:
+	case in.m.stats != nil:
+		c.ingest(s, in.m.stats)
+	default:
+		c.drop(s, fmt.Sprintf("sent an unexpected message: %+v", in.m))
+	}
+}
 
-		case m, ok := <-msgs:
-			if !ok {
-				if aborted == nil {
-					return c.finish(time.Now(), EndAborted), abortErr
-				}
-				if errors.Is(recvErr, io.EOF) {
-					recvErr = errors.New("ultron: the Worker disconnected")
-				}
-				return nil, recvErr
-			}
-			if m.stats == nil {
-				return nil, fmt.Errorf("ultron: unexpected message from the Worker: %+v", m)
-			}
-			now := time.Now()
-			c.mu.Lock()
-			c.state.ingest(localWorker, m.stats, now)
-			exitMet := aborted != nil && c.state.attacksExitMet()
-			done := c.state.done()
-			failed := aborted != nil && !done && c.state.abortOnFail(now, c.cfg.thresholdGrace)
-			c.mu.Unlock()
-			switch {
-			case done:
-				return end(now)
-			case failed:
-				if abort(now) != nil {
-					return c.finish(now, EndAborted), nil
-				}
-			case exitMet:
-				if err := startStage(c.state.current+1, now); err != nil {
-					return nil, err
-				}
-			}
+// tick sends the heartbeats and lets go of the Workers that went silent.
+// A Worker gives up on a silent Controller after the loss timeout; the
+// Controller waits one report period longer, so that a lost Worker has
+// stopped before the others take over its load.
+func (c *controller) tick(now time.Time) {
+	for _, i := range c.onlineIndexes() {
+		s := c.sessions[i]
+		if now.Sub(s.lastSeen) > c.cfg.lossTimeout+c.cfg.reportInterval {
+			c.drop(s, fmt.Sprintf("lost: no message for %v", now.Sub(s.lastSeen).Truncate(time.Millisecond)))
+			continue
+		}
+		if !s.push(controllerMessage{heartbeat: true}) {
+			c.drop(s, "lost: it does not keep up with the Controller")
 		}
 	}
 }
 
-// finish ends the Run, hands the final Report to the outputs and returns it.
-func (c *controller) finish(now time.Time, reason EndReason) *Report {
+// onlineIndexes returns the indexes of the Workers online, in order.
+func (c *controller) onlineIndexes() []int {
+	out := make([]int, 0, len(c.sessions))
+	for i := range c.sessions {
+		out = append(out, i)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// wantWorkers is how many Workers a Run waits for before it starts.
+func (c *controller) wantWorkers() int {
+	if c.cfg.expectedWorkers > 0 {
+		return c.cfg.expectedWorkers
+	}
+	return c.cfg.minWorkers
+}
+
+// request starts a Run, or makes it wait for the expected Workers.
+func (c *controller) request(q *runRequest) {
+	if c.run != nil || c.waiting != nil {
+		q.respond(nil, errRunInProgress)
+		return
+	}
+	if len(c.sessions) >= c.wantWorkers() {
+		c.startRun(q)
+		return
+	}
+	q.wait = time.NewTimer(c.cfg.workerWait)
+	c.waiting = q
+}
+
+// startRun starts the Run q asks for over the Workers online.
+func (c *controller) startRun(q *runRequest) {
+	online := c.onlineIndexes()
+	if len(online) < c.cfg.minWorkers {
+		q.respond(nil, fmt.Errorf("%w: %d online, the minimum is %d", ErrTooFewWorkers, len(online), c.cfg.minWorkers))
+		return
+	}
+	var mix []string
+	fingerprint := c.referenceFingerprint()
+	if c.cfg.mix != nil {
+		mix = c.cfg.mix.names()
+	} else {
+		for _, a := range c.sessions[online[0]].reg.attackers {
+			mix = append(mix, a.name)
+		}
+	}
+	if err := q.plan.validateTargets(mix); err != nil {
+		q.respond(nil, err)
+		return
+	}
+
+	now := time.Now()
+	c.runs++
+	r := &activeRun{req: q, id: c.runs, fingerprint: fingerprint, aborted: q.ctx.Done(), ticker: time.NewTicker(c.cfg.reportInterval)}
+	c.run = r
+	c.mu.Lock()
+	c.outputs = newOutputSet(q.ctx, c.cfg.outputs, c.warn)
+	c.state = newRunState(q.plan, mix, c.cfg, now)
+	c.state.onPoint = c.timePointLocked
+	c.state.onEvent = c.eventLocked
+	for _, i := range online {
+		c.state.join(c.sessions[i].status(now), now, false)
+	}
+	c.outputs.runStart(RunInfo{Plan: q.plan.name, Stages: q.plan.Stages(), StartTime: now, Labels: c.state.labels()})
+	c.mu.Unlock()
+	c.startStage(0, now)
+}
+
+// startStage starts Stage i, or stops the Workers when no Stage is left.
+func (c *controller) startStage(i int, now time.Time) {
+	r := c.run
+	if r.exit != nil {
+		r.exit.Stop()
+		r.exit = nil
+	}
+	c.mu.Lock()
+	share := c.state.startStage(i, now)
+	c.mu.Unlock()
+	r.share = share
+	if share == nil {
+		r.stopping = true
+		c.broadcast(controllerMessage{stop: &stopOrder{}})
+		c.afterSegmentsChanged(now)
+		return
+	}
+	share.run = r.id
+	if d := c.state.plan.stages[i].Exit.duration; d > 0 {
+		r.exit = time.NewTimer(d)
+	}
+	c.distribute(now)
+	c.afterSegmentsChanged(now)
+}
+
+// distribute sends every Worker of the Run its share of the running Stage.
+func (c *controller) distribute(now time.Time) {
+	r := c.run
+	c.mu.Lock()
+	workers := slices.Clone(c.state.workers)
+	st := c.state.runningStage()
+	for _, w := range workers {
+		st.participants[w] = true
+	}
+	c.mu.Unlock()
+	for i, w := range workers {
+		sh := r.share.split(i, len(workers))
+		sh.elapsed = now.Sub(st.start)
+		if s := c.sessions[w]; s != nil && !s.push(controllerMessage{share: sh}) {
+			c.drop(s, "lost: it does not keep up with the Controller")
+		}
+	}
+}
+
+// rebalance redistributes the running Stage over the Workers of the Run.
+func (c *controller) rebalance(now time.Time) {
+	r := c.run
+	if r == nil || r.stopping || r.share == nil {
+		return
+	}
+	c.mu.Lock()
+	c.state.onEvent(Event{Kind: EventRebalanced, Time: now, Message: fmt.Sprintf("stage %d rebalanced over %d Workers", r.share.stage, len(c.state.workers))}, false)
+	c.mu.Unlock()
+	c.distribute(now)
+}
+
+// broadcast sends m to every Worker of the Run.
+func (c *controller) broadcast(m controllerMessage) {
+	c.mu.Lock()
+	workers := slices.Clone(c.state.workers)
+	c.mu.Unlock()
+	for _, w := range workers {
+		if s := c.sessions[w]; s != nil && !s.push(m) {
+			c.drop(s, "lost: it does not keep up with the Controller")
+		}
+	}
+}
+
+// ingest adds a statistics report of a Worker.
+func (c *controller) ingest(s *session, rep *statsReport) {
+	now := time.Now()
+	if rep.seq <= s.lastSeq {
+		return // a duplicate
+	}
+	gap := rep.seq > s.lastSeq+1
+	from := s.lastSeq + 1
+	s.lastSeq = rep.seq
+	r := c.run
+	if r == nil || rep.run != r.id {
+		return // left over from an earlier Run
+	}
+	c.mu.Lock()
+	if gap {
+		c.state.onEvent(Event{Kind: EventWarning, Time: now, Message: fmt.Sprintf(
+			"worker %d (%s): reports %d to %d never arrived", s.index, s.reg.name, from, rep.seq-1)}, false)
+	}
+	c.state.ingest(s.index, rep, now)
+	exitMet := !r.stopping && c.state.attacksExitMet()
+	failed := !r.stopping && !c.state.done() && c.state.abortOnFail(now, c.cfg.thresholdGrace)
+	c.mu.Unlock()
+	switch {
+	case failed:
+		c.abort(now)
+	case exitMet:
+		c.startStage(c.state.current+1, now)
+	default:
+		c.afterSegmentsChanged(now)
+	}
+}
+
+// abort cancels the Attacks in progress and waits for the Workers to report
+// them, for as long as they may wait for them themselves plus two report
+// periods. The end reason must be set before, unless it is a user's abort.
+func (c *controller) abort(now time.Time) {
+	r := c.run
+	r.aborted = nil
+	r.stopping = true
+	if r.exit != nil {
+		r.exit.Stop()
+		r.exit = nil
+	}
+	c.mu.Lock()
+	c.state.abort(now)
+	c.mu.Unlock()
+	c.broadcast(controllerMessage{stop: &stopOrder{abort: true}})
+	r.abortWait = time.NewTimer(c.cfg.abortTimeout + 2*c.cfg.reportInterval)
+	c.afterSegmentsChanged(now)
+}
+
+// finalizeWait is how long after a segment closed the Controller finalizes
+// it without the Workers that have not finished it: the finalization wait,
+// plus one report period for their last report to arrive.
+func (c *controller) finalizeWait() time.Duration {
+	return c.cfg.finalize + c.cfg.reportInterval
+}
+
+// afterSegmentsChanged ends the Run once every segment is final, or arms the
+// timer of the next forced finalization.
+func (c *controller) afterSegmentsChanged(now time.Time) {
+	r := c.run
+	if r == nil {
+		return
+	}
+	c.mu.Lock()
+	c.state.finalizeClosed(now)
+	done := c.state.done()
+	next, ok := c.state.nextForcedFinalization(c.finalizeWait())
+	c.mu.Unlock()
+	if done {
+		c.end(now)
+		return
+	}
+	if r.finalize != nil {
+		r.finalize.Stop()
+		r.finalize = nil
+	}
+	if ok {
+		r.finalize = time.NewTimer(max(next.Sub(now), 0))
+	}
+}
+
+// end finishes the Run, tells the Workers and returns the final Report to
+// the request.
+func (c *controller) end(now time.Time) {
+	r := c.run
+	c.run = nil
+	r.stopTimers()
+	reason := EndCompleted
+	if r.aborted == nil {
+		reason = EndAborted
+	}
 	c.mu.Lock()
 	c.state.finish(now, reason)
-	r := c.state.report(now)
+	rep := c.state.report(now)
 	c.mu.Unlock()
-	c.outputs.runEnd(r, c.cfg.outputTimeout)
-	return r
+	for _, i := range c.onlineIndexes() {
+		c.sessions[i].push(controllerMessage{runEnd: &runEnd{run: r.id}})
+	}
+	c.outputs.runEnd(rep, c.cfg.outputTimeout)
+	c.outputs.cancel()
+	if rep.EndReason == EndAborted && r.err == nil && r.req.ctx.Err() != nil {
+		r.err = context.Cause(r.req.ctx)
+	}
+	r.req.respond(rep, r.err)
 }
 
 // timePointLocked hands a time point to the outputs. c.mu is held.
@@ -243,482 +738,4 @@ func (c *controller) snapshot() *Report {
 		return nil
 	}
 	return c.state.report(time.Now())
-}
-
-// runState is what the Controller knows about the Run in progress.
-type runState struct {
-	plan      *Plan
-	mix       []string // Attacker names in Mix order
-	quantiles []float64
-	workers   []int // online Workers
-	runLabels map[string]string
-
-	// limits caps the names across Workers, each of which caps its own.
-	limits *limits
-	warned map[string]bool // warnings that are raised once per Run
-
-	start, end time.Time
-	endReason  EndReason
-	endDetail  string
-	current    int // index of the running Stage; len(stages) once all ended
-	stages     []*stageState
-	events     []Event
-
-	series    []TimePoint
-	lastCut   time.Time
-	period    statsSet // Results completed since lastCut, keyed by Attacker and Step
-	periodLag lagStats // Start Lag of the Attacks completed since lastCut
-	// periodPrimary is, per Attacker, the distribution of the figures of
-	// the time point: Response Times of Open Model Attacks and Service
-	// Times of Closed Model ones.
-	periodPrimary map[string]*Distribution
-
-	// startLagLimit is the Start Lag above which a Worker is warned about,
-	// once per Stage; lagWarned records the warnings given.
-	startLagLimit time.Duration
-	lagWarned     map[[2]int]bool // {worker, stage}
-
-	// onPoint and onEvent are told about every time point cut and every
-	// event that happens.
-	onPoint func(TimePoint)
-	onEvent func(e Event, fromOutput bool)
-}
-
-type stageState struct {
-	stage      Stage
-	start, end time.Time
-	// from is the level the Stage starts its Ramp from: a Concurrency
-	// under the Closed Model, fromRate an Arrival Rate under the Open one.
-	from     int
-	fromRate float64
-	attacks  uint64 // completed Attacks started in the Stage
-	segments map[Phase]*segmentState
-	verdicts []ThresholdResult // nil until the Steady segment is final
-}
-
-type segmentState struct {
-	key      segmentKey
-	stats    statsSet   // keyed by Attacker and Step
-	open     openCounts // Open Model only
-	seen     bool       // some data arrived
-	finished map[int]bool
-	final    bool
-}
-
-func newRunState(plan *Plan, mix []string, cfg *config, workers []int, now time.Time) *runState {
-	r := &runState{
-		plan: plan, mix: mix, quantiles: cfg.quantiles, workers: workers, runLabels: cfg.labels,
-		warned: map[string]bool{}, start: now, lastCut: now, current: -1, period: statsSet{},
-		periodPrimary: map[string]*Distribution{}, startLagLimit: cfg.startLagLimit, lagWarned: map[[2]int]bool{},
-	}
-	r.limits = newLimits(cfg.stepLimit, cfg.categoryLimit, cfg.metricLimit, r.warnOnce)
-	for i, s := range plan.stages {
-		st := &stageState{stage: s, segments: map[Phase]*segmentState{}}
-		for _, p := range []Phase{PhaseRamp, PhaseSteady} {
-			st.segments[p] = &segmentState{key: segmentKey{stage: i, phase: p}, stats: statsSet{}, finished: map[int]bool{}}
-		}
-		r.stages = append(r.stages, st)
-	}
-	return r
-}
-
-// startStage ends the running Stage and starts Stage i, returning the share
-// to send to the Worker; it returns nil when i is past the last Stage.
-// A Stage whose Load Model differs from the previous one's starts its Ramp
-// from 0.
-func (r *runState) startStage(i int, now time.Time) *stageShare {
-	from, fromRate := 0, 0.0
-	prev := r.runningStage()
-	if prev != nil {
-		prev.end = now
-	}
-	r.current = i
-	if i >= len(r.stages) {
-		r.end = now
-		return nil
-	}
-	st := r.stages[i]
-	if prev != nil {
-		t := now.Sub(prev.start)
-		switch p := prev.stage.Load.(type) {
-		case ClosedModel:
-			if _, same := st.stage.Load.(ClosedModel); same {
-				from = closedLevel(prev.from, p.Concurrency, p.Ramp, t)
-			}
-		case OpenModel:
-			if _, same := st.stage.Load.(OpenModel); same {
-				fromRate = openRate(prev.fromRate, p.ArrivalRate, p.Ramp, t)
-			}
-		}
-	}
-	st.start, st.from, st.fromRate = now, from, fromRate
-	switch m := st.stage.Load.(type) {
-	case OpenModel:
-		return &stageShare{stage: i, open: true, fromRate: fromRate, toRate: m.ArrivalRate, maxVUs: m.maxVirtualUsers(), ramp: m.Ramp, attackTimeout: r.plan.attackTimeout}
-	case ClosedModel:
-		return &stageShare{stage: i, from: from, to: m.Concurrency, ramp: m.Ramp, thinkTime: m.ThinkTime, attackTimeout: r.plan.attackTimeout}
-	}
-	panic("ultron: unknown Load Model")
-}
-
-// abort ends the running Stage and the Run now; no other Stage starts.
-func (r *runState) abort(now time.Time) {
-	if st := r.runningStage(); st != nil {
-		st.end = now
-	}
-	r.current = len(r.stages)
-	r.end = now
-	if r.endReason == "" {
-		r.endReason = EndAborted
-	}
-}
-
-// labels returns a copy of the labels of the Run.
-func (r *runState) labels() map[string]string {
-	if r.runLabels == nil {
-		return nil
-	}
-	out := make(map[string]string, len(r.runLabels))
-	for k, v := range r.runLabels {
-		out[k] = v
-	}
-	return out
-}
-
-// warnOnce records a warning unless the same one was recorded before.
-func (r *runState) warnOnce(msg string) {
-	if r.warned[msg] {
-		return
-	}
-	r.warned[msg] = true
-	r.onEvent(Event{Kind: EventWarning, Time: time.Now(), Message: msg}, false)
-}
-
-// limitNames applies the Run's limits to the Failure categories and custom
-// metrics of an Attacker's statistics.
-func (r *runState) limitNames(attacker string, st *attackStats) {
-	for cat, n := range st.categories {
-		if !r.limits.categories.admit(attacker, cat) {
-			delete(st.categories, cat)
-			st.categories[OtherName] += n
-		}
-	}
-	for name := range st.counters {
-		if !r.limits.metrics.admit(attacker, name) {
-			delete(st.counters, name)
-		}
-	}
-	for name := range st.observed {
-		if !r.limits.metrics.admit(attacker, name) {
-			delete(st.observed, name)
-		}
-	}
-}
-
-func (r *runState) runningStage() *stageState {
-	if r.current < 0 || r.current >= len(r.stages) {
-		return nil
-	}
-	return r.stages[r.current]
-}
-
-// ingest adds a statistics report of a Worker.
-func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
-	for _, msg := range rep.warnings {
-		r.warnOnce(msg)
-	}
-	for k, st := range rep.stats {
-		if k.segment.stage < 0 || k.segment.stage >= len(r.stages) {
-			continue
-		}
-		stage := r.stages[k.segment.stage]
-		seg, ok := stage.segments[k.segment.phase]
-		if !ok {
-			continue
-		}
-		seg.seen = true
-		key := statKey{attacker: k.attacker, step: k.step}
-		if key.step != "" && !r.limits.steps.admit(key.attacker, key.step) {
-			key.step = OtherName
-		}
-		r.limitNames(key.attacker, st)
-		seg.stats.get(key).merge(st)
-		if key.step == "" {
-			stage.attacks += st.attacks
-		}
-		r.period.get(key).merge(st)
-		if key.step == "" {
-			pd := r.periodPrimary[key.attacker]
-			if pd == nil {
-				pd = newDistribution()
-				r.periodPrimary[key.attacker] = pd
-			}
-			pd.merge(st.primary())
-		}
-	}
-	for k, c := range rep.open {
-		if k.stage < 0 || k.stage >= len(r.stages) {
-			continue
-		}
-		if seg, ok := r.stages[k.stage].segments[k.phase]; ok {
-			seg.seen = true
-			seg.open.merge(c)
-		}
-	}
-	r.periodLag.merge(rep.startLag)
-	if rep.startLag.max > r.startLagLimit && r.current < len(r.stages) && !r.lagWarned[[2]int{worker, r.current}] {
-		r.lagWarned[[2]int{worker, r.current}] = true
-		r.onEvent(Event{Kind: EventWarning, Time: now, Message: fmt.Sprintf(
-			"worker %d: Start Lag reached %v, over %v: the load generator may have become the bottleneck",
-			worker, rep.startLag.max, r.startLagLimit)}, false)
-	}
-	for _, k := range rep.finished {
-		if k.stage < 0 || k.stage >= len(r.stages) {
-			continue
-		}
-		if seg, ok := r.stages[k.stage].segments[k.phase]; ok {
-			seg.finished[worker] = true
-			r.maybeFinalize(seg, now)
-		}
-	}
-}
-
-// maybeFinalize makes seg final once every online Worker has finished it.
-func (r *runState) maybeFinalize(seg *segmentState, now time.Time) {
-	if seg.final {
-		return
-	}
-	for _, w := range r.workers {
-		if !seg.finished[w] {
-			return
-		}
-	}
-	seg.final = true
-	if seg.key.phase == PhaseSteady {
-		r.judgeStage(seg.key.stage, now)
-	}
-	if rep := r.segmentReport(seg.key.stage, seg.key.phase, now); rep != nil {
-		r.onEvent(Event{Kind: EventSegmentFinalized, Time: now, Segment: rep}, false)
-	}
-}
-
-// attacksExitMet reports whether the running Stage has completed the number
-// of Attacks its Exit Condition asks for.
-func (r *runState) attacksExitMet() bool {
-	st := r.runningStage()
-	return st != nil && st.stage.Exit.attacks > 0 && st.attacks >= st.stage.Exit.attacks
-}
-
-// done reports whether every Stage ended and all the segments of those that
-// ran are final.
-func (r *runState) done() bool {
-	if r.current < len(r.stages) {
-		return false
-	}
-	for _, st := range r.stages {
-		if st.start.IsZero() {
-			continue // never started: the Run was aborted
-		}
-		if rampOf(st.stage.Load) > 0 && !st.segments[PhaseRamp].final {
-			return false
-		}
-		if !st.segments[PhaseSteady].final {
-			return false
-		}
-	}
-	return true
-}
-
-// cutTimePoint closes the current report period.
-func (r *runState) cutTimePoint(now time.Time) {
-	interval := now.Sub(r.lastCut)
-	p := TimePoint{Time: now, Interval: interval, StartLag: StartLag{Max: r.periodLag.max, Mean: r.periodLag.mean()}}
-	p.Stage, p.Workers = min(max(r.current, 0), len(r.stages)-1), len(r.workers)
-	steps := stepsByAttacker(r.period)
-	for _, name := range r.mix {
-		st := r.period.get(statKey{attacker: name})
-		// Under the Open Model the figures come from the Response Time.
-		primary := r.periodPrimary[name]
-		if primary == nil {
-			primary = newDistribution()
-		}
-		ap := AttackerPoint{Name: name, Attacks: st.attacks, Failures: st.failures, Skipped: st.skipped, Max: primary.Max()}
-		if interval > 0 {
-			ap.Throughput = float64(st.attacks) / interval.Seconds()
-		}
-		ap.Quantiles = r.durationQuantiles(primary)
-		for _, step := range sortedNames(steps[name]) {
-			s := steps[name][step]
-			ap.Steps = append(ap.Steps, StepPoint{Name: step, Count: s.attacks, Failures: s.failures, Quantiles: r.durationQuantiles(s.service), Max: s.service.Max()})
-		}
-		for _, metric := range sortedNames(st.counters) {
-			mp := MetricPoint{Name: metric, Kind: MetricCount, Total: st.counters[metric]}
-			if interval > 0 {
-				mp.Rate = float64(mp.Total) / interval.Seconds()
-			}
-			ap.Metrics = append(ap.Metrics, mp)
-		}
-		for _, metric := range sortedNames(st.observed) {
-			d := st.observed[metric]
-			mp := MetricPoint{Name: metric, Kind: MetricObserve, Count: d.Count(), Max: d.Max()}
-			for _, q := range r.quantiles {
-				mp.Quantiles = append(mp.Quantiles, ValueQuantile{Quantile: q, Value: d.Quantile(q)})
-			}
-			ap.Metrics = append(ap.Metrics, mp)
-		}
-		p.Attackers = append(p.Attackers, ap)
-	}
-	r.series = append(r.series, p)
-	r.lastCut = now
-	r.period = statsSet{}
-	r.periodLag = lagStats{}
-	r.periodPrimary = map[string]*Distribution{}
-	r.onPoint(p)
-}
-
-func (r *runState) durationQuantiles(d *Distribution) []QuantileValue {
-	out := make([]QuantileValue, 0, len(r.quantiles))
-	for _, q := range r.quantiles {
-		out = append(out, QuantileValue{Quantile: q, Value: d.Quantile(q)})
-	}
-	return out
-}
-
-// finish records the end of the Run.
-func (r *runState) finish(now time.Time, reason EndReason) {
-	if st := r.runningStage(); st != nil {
-		st.end = now
-	}
-	if r.end.IsZero() {
-		r.end = now
-	}
-	if r.endReason == "" {
-		r.endReason = reason
-	}
-	if now.After(r.lastCut) || len(r.period) > 0 {
-		r.cutTimePoint(now)
-	}
-}
-
-// report builds the Report as of now.
-func (r *runState) report(now time.Time) *Report {
-	rep := &Report{
-		Plan:       r.plan.name,
-		Labels:     r.labels(),
-		StartTime:  r.start,
-		EndTime:    r.end,
-		EndReason:  r.endReason,
-		EndDetail:  r.endDetail,
-		Events:     append([]Event(nil), r.events...),
-		TimeSeries: append([]TimePoint(nil), r.series...),
-	}
-	total := statsSet{}
-	anyOpen := false
-	for _, st := range r.stages {
-		if _, ok := st.stage.Load.(OpenModel); ok && !st.start.IsZero() {
-			anyOpen = true
-		}
-	}
-	for i, st := range r.stages {
-		sr := StageReport{Load: st.stage.Load, Exit: st.stage.Exit, StartTime: st.start, EndTime: st.end, Attacks: st.attacks}
-		if !st.start.IsZero() {
-			sr.Ramp = r.segmentReport(i, PhaseRamp, now)
-			sr.Steady = r.segmentReport(i, PhaseSteady, now)
-		}
-		sr.Thresholds = r.stageVerdicts(i)
-		_, open := st.stage.Load.(OpenModel)
-		for _, seg := range st.segments {
-			for k, s := range seg.stats {
-				if anyOpen && !open && k.step == "" {
-					// Under the Closed Model the Response Time is the
-					// Service Time.
-					s = s.withResponse(s.service)
-				}
-				total.get(k).merge(s)
-			}
-		}
-		rep.Stages = append(rep.Stages, sr)
-	}
-	runEnd := r.end
-	if runEnd.IsZero() {
-		runEnd = now
-	}
-	rep.Attackers = r.rows(total, runEnd.Sub(r.start).Seconds())
-	rep.Total = totalOf(rep.Attackers, runEnd.Sub(r.start).Seconds())
-	rep.Verdict = runVerdict(rep)
-	return rep
-}
-
-// segmentReport builds the report of a segment as of now, or returns nil if
-// the segment does not exist (yet).
-func (r *runState) segmentReport(stage int, phase Phase, now time.Time) *SegmentReport {
-	st := r.stages[stage]
-	ramp := rampOf(st.stage.Load)
-	seg := st.segments[phase]
-	rampEnd := st.start.Add(ramp)
-	if !st.end.IsZero() && st.end.Before(rampEnd) {
-		rampEnd = st.end
-	}
-	out := &SegmentReport{Stage: stage, Phase: phase, Final: seg.final}
-	switch phase {
-	case PhaseRamp:
-		if ramp == 0 {
-			return nil
-		}
-		out.StartTime = st.start
-		if !rampEnd.After(now) {
-			out.EndTime = rampEnd
-		}
-	case PhaseSteady:
-		// The Steady segment exists once the Ramp ended while the Stage was
-		// running, or once a Worker reported Attacks started in it.
-		if rampEnd.After(now) || (!st.end.IsZero() && st.end.Before(st.start.Add(ramp))) {
-			if !seg.seen {
-				return nil
-			}
-		}
-		out.StartTime = st.start.Add(ramp)
-		out.EndTime = st.end
-	}
-	end := out.EndTime
-	if end.IsZero() {
-		end = now
-	}
-	seconds := end.Sub(out.StartTime).Seconds()
-	out.Attackers = r.rows(seg.stats, seconds)
-	out.Total = totalOf(out.Attackers, seconds)
-	if _, ok := st.stage.Load.(OpenModel); ok {
-		out.Dropped = droppedOf(seg.open)
-	}
-	return out
-}
-
-// rows builds one row per Attacker of the Mix from statistics keyed by
-// Attacker and Step.
-func (r *runState) rows(set statsSet, seconds float64) []AttackerReport {
-	steps := stepsByAttacker(set)
-	rows := make([]AttackerReport, 0, len(r.mix))
-	for _, name := range r.mix {
-		row := rowOf(name, set.get(statKey{attacker: name}), steps[name], seconds)
-		row.setQuantiles(r.quantiles)
-		rows = append(rows, row)
-	}
-	return rows
-}
-
-// stepsByAttacker groups the Step statistics of set by Attacker and Step.
-func stepsByAttacker(set statsSet) map[string]map[string]*attackStats {
-	out := map[string]map[string]*attackStats{}
-	for k, st := range set {
-		if k.step == "" {
-			continue
-		}
-		m := out[k.attacker]
-		if m == nil {
-			m = map[string]*attackStats{}
-			out[k.attacker] = m
-		}
-		m[k.step] = st
-	}
-	return out
 }

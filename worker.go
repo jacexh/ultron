@@ -15,8 +15,9 @@ import (
 	"time"
 )
 
-// worker runs Virtual Users for the Controller it is connected to and
-// reports their statistics once per report period.
+// worker serves one connection to a Controller: it runs Virtual Users for
+// the Runs the Controller hands it and reports their statistics once per
+// report period. A Worker that reconnects is a new worker.
 type worker struct {
 	mix   *Mix
 	seq   []*mixEntry
@@ -24,6 +25,12 @@ type worker struct {
 	// current is the segment Closed Model Virtual Users start their Attacks
 	// in; nil when no Closed Model Stage runs.
 	current atomic.Pointer[segment]
+
+	// name is the display name the Worker registers with.
+	name string
+	// protocolVersion is the version the Worker registers with; tests
+	// change it.
+	protocolVersion int
 
 	// Set from the Controller's welcome, before any Virtual User runs.
 	index          int
@@ -40,16 +47,17 @@ type worker struct {
 	// Worker.
 	beforeDispatch func()
 
-	// The fields below are used by the Worker's loop goroutine only.
+	// The fields below are used by the Worker's loop goroutine only, and
+	// belong to the Run in progress.
 
 	// closing holds the segments no new Attack can start in but that have
 	// not been reported finished yet, with the timers that cancel their
 	// remaining Attacks.
 	closing map[segmentKey]*time.Timer
 	// expired receives the closing segments whose finalization wait ran
-	// out; loopDone is closed when the loop returns.
+	// out; runDone is closed when the Run ends on the Worker.
 	expired         chan segmentKey
-	loopDone        chan struct{}
+	runDone         chan struct{}
 	finalizeTimeout time.Duration
 	// open counts the Open Model Attacks planned and Dropped since the last
 	// report.
@@ -57,7 +65,7 @@ type worker struct {
 }
 
 func newWorker(mix *Mix) *worker {
-	return &worker{mix: mix, seq: mix.sequence(), stats: newShardedStats()}
+	return &worker{mix: mix, seq: mix.sequence(), stats: newShardedStats(), protocolVersion: protocolVersion}
 }
 
 // warn queues a warning for the Controller.
@@ -78,8 +86,9 @@ func (w *worker) takeWarnings() []string {
 // scheduler drives the Virtual Users of a Worker along the curve of its
 // current Stage share. There is one per Load Model.
 type scheduler interface {
-	// start switches to a new Stage share of the scheduler's Load Model,
-	// closing the segments of the previous one.
+	// start switches to a new Stage share of the scheduler's Load Model.
+	// A share of another Stage closes the segments of the previous one; a
+	// share of the same Stage (a Rebalance) only moves to the new curve.
 	start(share *stageShare)
 	// advance is called when the timer fires.
 	advance()
@@ -89,56 +98,108 @@ type scheduler interface {
 	timer() <-chan time.Time
 }
 
-// run serves one connection to a Controller until the Controller closes it
-// or ctx ends.
-func (w *worker) run(ctx context.Context, c workerConn) error {
-	defer c.Close()
+// errControllerLost means a Worker heard nothing from its Controller for
+// the loss timeout, or the connection broke.
+var errControllerLost = errors.New("ultron: lost contact with the Controller")
 
-	reg := &registration{}
+// RejectedError is returned by RunWorker when the Controller refuses the
+// Worker, for example because its Mix differs from the Run's.
+type RejectedError struct {
+	// Reason is the Controller's explanation.
+	Reason string
+}
+
+func (e *RejectedError) Error() string {
+	return "ultron: the Controller rejected the Worker: " + e.Reason
+}
+
+// handshakeTimeout bounds the wait for the Controller's answer to a
+// registration.
+const handshakeTimeout = defaultLossTimeout
+
+func (w *worker) registration() *registration {
+	reg := &registration{protocolVersion: w.protocolVersion, version: moduleVersion(), fingerprint: w.mix.fingerprint(), name: w.name}
 	for _, e := range w.mix.entries {
 		reg.attackers = append(reg.attackers, attackerWeight{name: e.name, weight: e.weight})
 	}
-	if err := c.Send(ctx, workerMessage{register: reg}); err != nil {
-		return err
+	return reg
+}
+
+// run serves one connection to a Controller until the connection breaks, the
+// Controller goes silent for its loss timeout, or ctx ends; the Run in
+// progress is then dropped and its Virtual Users discarded. welcomed is
+// called once the Controller accepted the Worker. When oneShot, run returns
+// with ended set as soon as the Controller says a Run is over.
+func (w *worker) run(ctx context.Context, c workerConn, oneShot bool, welcomed func()) (ended bool, err error) {
+	defer c.Close()
+
+	if err := c.Send(ctx, workerMessage{register: w.registration()}); err != nil {
+		return false, err
 	}
-	first, err := c.Recv(ctx)
-	if err != nil {
-		return err
+	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	first, err := c.Recv(hctx)
+	cancel()
+	switch {
+	case err != nil:
+		return false, err
+	case first.reject != nil:
+		return false, &RejectedError{Reason: first.reject.reason}
+	case first.welcome == nil:
+		return false, errors.New("ultron: the Controller did not welcome the Worker")
 	}
-	if first.welcome == nil {
-		return errors.New("ultron: the Controller did not welcome the Worker")
-	}
+	welcomed()
 	params := first.welcome
 	w.index = params.index
 	w.limits = newLimits(params.stepLimit, params.categoryLimit, params.metricLimit, w.warn)
 	w.cleanupTimeout = params.cleanupTimeout
+	w.finalizeTimeout = params.finalizeTimeout
 
 	var recvErr error
 	msgs := receive(ctx, c, &recvErr)
 	ticker := time.NewTicker(params.reportInterval)
 	defer ticker.Stop()
+	loss := time.NewTimer(params.lossTimeout)
+	defer loss.Stop()
 
-	w.closing = map[segmentKey]*time.Timer{}
-	w.expired = make(chan segmentKey)
-	w.loopDone = make(chan struct{})
-	w.finalizeTimeout = params.finalizeTimeout
-	w.open = map[segmentKey]*openCounts{}
-	defer func() {
-		close(w.loopDone)
+	// The Run in progress, if inRun.
+	var (
+		inRun    bool
+		runID    uint64
+		vus      *vuPool
+		sched    scheduler
+		stopped  <-chan struct{} // closed once the Virtual Users stopped
+		aborted  <-chan int      // receives how many Attacks did not return
+		aborting bool            // the Attacks are being cancelled: nothing is finished yet
+	)
+	startRun := func(id uint64) {
+		inRun, runID = true, id
+		w.closing = map[segmentKey]*time.Timer{}
+		w.expired = make(chan segmentKey)
+		w.runDone = make(chan struct{})
+		w.open = map[segmentKey]*openCounts{}
+		vus = newVUPool(ctx, w)
+	}
+	// endRun stops the Run in progress and discards its Virtual Users.
+	endRun := func() {
+		if !inRun {
+			return
+		}
+		if sched != nil {
+			sched.end()
+			sched = nil
+		}
+		vus.discard(params.abortTimeout, w.cleanupTimeout)
+		close(w.runDone)
 		for _, t := range w.closing {
 			t.Stop()
 		}
-	}()
-
-	vus := newVUPool(ctx, w)
-	// However the Worker ends, its Virtual Users are discarded.
-	defer vus.discard(params.abortTimeout, w.cleanupTimeout)
-	var sched scheduler
-	defer func() {
-		if sched != nil {
-			sched.end()
-		}
-	}()
+		w.closing, w.expired, w.open = nil, nil, nil
+		w.current.Store(nil)
+		w.stats.drain() // nobody wants what is left
+		w.takeWarnings()
+		inRun, vus, stopped, aborted, aborting = false, nil, nil, nil, false
+	}
+	defer endRun()
 	timer := func() <-chan time.Time {
 		if sched == nil {
 			return nil
@@ -147,7 +208,7 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 	}
 
 	var seq uint64
-	aborting := false // the Attacks are being cancelled: nothing is finished yet
+	lastReport := time.Now()
 	report := func() error {
 		// Which segments are finished must be decided before draining, so
 		// the drain holds their last Results.
@@ -156,29 +217,41 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 			finished = w.takeFinished()
 		}
 		seq++
+		now := time.Now()
 		stats, lag := w.stats.drain()
-		r := &statsReport{seq: seq, stats: stats, finished: finished, open: w.open, startLag: lag, warnings: w.takeWarnings()}
+		r := &statsReport{
+			run: runID, seq: seq, covers: now.Sub(lastReport), stats: stats, finished: finished, open: w.open,
+			startLag: lag, warnings: w.takeWarnings(), virtualUsers: vus.busy(),
+		}
+		lastReport = now
 		w.open = map[segmentKey]*openCounts{}
 		return c.Send(ctx, workerMessage{stats: r})
 	}
 
-	var stopped <-chan struct{} // closed once the Virtual Users stopped
-	var aborted <-chan int      // receives how many Attacks did not return
 	for {
 		select {
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return false, context.Cause(ctx)
+
+		case <-loss.C:
+			return false, errControllerLost
 
 		case <-ticker.C:
-			if err := report(); err != nil {
-				return err
+			var err error
+			if inRun {
+				err = report()
+			} else {
+				err = c.Send(ctx, workerMessage{heartbeat: true})
+			}
+			if err != nil {
+				return false, err
 			}
 
 		case <-stopped:
 			// Report the end of the Run without waiting for the next period.
 			stopped = nil
 			if err := report(); err != nil {
-				return err
+				return false, err
 			}
 
 		case hung := <-aborted:
@@ -187,14 +260,14 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 				w.warn(fmt.Sprintf("worker %d: %d Attacks did not return within %v after the Run was aborted", w.index, hung, params.abortTimeout))
 			}
 			if err := report(); err != nil {
-				return err
+				return false, err
 			}
 
 		case k := <-w.expired:
 			if _, ok := w.closing[k]; ok {
 				vus.cancelAttacks(func(s segmentKey) bool { return s == k })
 				if err := report(); err != nil {
-					return err
+					return false, err
 				}
 			}
 
@@ -203,13 +276,24 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 
 		case m, ok := <-msgs:
 			if !ok {
-				if errors.Is(recvErr, io.EOF) {
-					return nil
+				if errors.Is(recvErr, io.EOF) || errors.Is(recvErr, errConnClosed) {
+					return false, errControllerLost
 				}
-				return recvErr
+				return false, recvErr
 			}
+			loss.Reset(params.lossTimeout)
 			switch {
+			case m.heartbeat:
 			case m.share != nil:
+				if inRun && runID != m.share.run {
+					endRun()
+				}
+				if !inRun {
+					startRun(m.share.run)
+				}
+				if vus.stopping() {
+					continue // the Run is stopping: no new load
+				}
 				switch s := sched.(type) {
 				case *closedScheduler:
 					if !m.share.open {
@@ -235,6 +319,9 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 				}
 				sched.start(m.share)
 			case m.stop != nil:
+				if !inRun || vus.stopping() {
+					continue
+				}
 				if sched != nil {
 					sched.end()
 					sched = nil
@@ -245,8 +332,15 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 				} else {
 					stopped = vus.stop()
 				}
+			case m.runEnd != nil:
+				if inRun && runID == m.runEnd.run {
+					endRun()
+				}
+				if oneShot {
+					return true, nil
+				}
 			default:
-				return fmt.Errorf("ultron: unexpected message from the Controller: %+v", m)
+				return false, fmt.Errorf("ultron: unexpected message from the Controller: %+v", m)
 			}
 		}
 	}
@@ -257,14 +351,15 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 // progress after the finalization wait are cancelled. The caller makes sure
 // no new Attack can start in them before the next report.
 func (w *worker) close(keys ...segmentKey) {
+	expired, done := w.expired, w.runDone
 	for _, k := range keys {
 		if _, ok := w.closing[k]; ok {
 			continue
 		}
 		w.closing[k] = time.AfterFunc(w.finalizeTimeout, func() {
 			select {
-			case w.expired <- k:
-			case <-w.loopDone:
+			case expired <- k:
+			case <-done:
 			}
 		})
 	}
@@ -303,7 +398,11 @@ type closedScheduler struct {
 }
 
 func (s *closedScheduler) start(share *stageShare) {
-	s.closeStage()
+	if s.share != nil && s.share.stage == share.stage {
+		s.stopTimer() // a Rebalance: the segments stay open
+	} else {
+		s.closeStage()
+	}
 	s.share = share
 	s.began = time.Now().Add(-share.elapsed)
 	s.advance()
@@ -381,13 +480,18 @@ type openScheduler struct {
 }
 
 func (s *openScheduler) start(share *stageShare) {
-	s.closeStage()
+	rebalance := s.share != nil && s.share.stage == share.stage
+	if rebalance {
+		s.stopTimer() // the segments stay open
+	} else {
+		s.closeStage()
+	}
 	s.share = share
 	s.began = time.Now().Add(-share.elapsed)
 	// Attacks planned before the Worker got the share are not its own.
 	planned := openPlanned(share.fromRate, share.toRate, share.ramp, share.elapsed)
 	s.next = int64(math.Ceil(planned - 1e-9))
-	s.rampClosed = share.ramp == 0
+	s.rampClosed = share.ramp == 0 || (rebalance && s.rampClosed)
 	s.advance()
 }
 
@@ -508,6 +612,25 @@ type vuPool struct {
 func newVUPool(ctx context.Context, w *worker) *vuPool {
 	ctx, cancel := context.WithCancel(ctx)
 	return &vuPool{w: w, ctx: ctx, cancel: cancel, quit: make(chan struct{})}
+}
+
+// busy counts the Virtual Users serving the load: those of the Closed Model
+// and those running an Open Model Attack.
+func (p *vuPool) busy() int {
+	if p == nil {
+		return 0
+	}
+	return len(p.closed) + int(p.openBusy.Load())
+}
+
+// stopping reports whether the pool was told to stop or abort.
+func (p *vuPool) stopping() bool {
+	select {
+	case <-p.quit:
+		return true
+	default:
+		return p.abortEnded != nil
+	}
 }
 
 // scale makes n Virtual Users serve the Closed Model.

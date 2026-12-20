@@ -1,5 +1,10 @@
 package ultron
 
+import (
+	"context"
+	"sync"
+)
+
 // WithSnapshot hands f the function that queries the Report of the Run in
 // progress, as the REST interface will.
 func WithSnapshot(f func(query func() *Report)) Option {
@@ -10,4 +15,71 @@ func WithSnapshot(f func(query func() *Report)) Option {
 // up, before it reads the clock, so that a test can make the Worker late.
 func WithSchedulerStall(f func()) Option {
 	return func(c *config) { c.beforeDispatch = f }
+}
+
+// Cluster is an in-process network for distributed Runs in tests: a Run
+// given Controller() takes the Workers that RunWorker connects with
+// Worker(name).
+type Cluster struct {
+	l *inProcessListener
+
+	mu    sync.Mutex
+	pipes map[string][]*pipeEnd[workerMessage, controllerMessage]
+}
+
+func NewCluster() *Cluster {
+	return &Cluster{l: newInProcessListener(), pipes: map[string][]*pipeEnd[workerMessage, controllerMessage]{}}
+}
+
+// Controller makes the Run distributed over the cluster.
+func (c *Cluster) Controller() Option {
+	return func(cfg *config) { cfg.transport = c.l }
+}
+
+// Worker connects a Worker to the cluster under name.
+func (c *Cluster) Worker(name string, opts ...WorkerOption) WorkerOption {
+	return func(cfg *workerConfig) {
+		cfg.name = name
+		cfg.dial = func(ctx context.Context) (workerConn, error) {
+			cc, w := newPipe()
+			select {
+			case c.l.pending <- cc:
+			case <-c.l.closed:
+				return nil, errConnClosed
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
+			}
+			c.mu.Lock()
+			c.pipes[name] = append(c.pipes[name], w)
+			c.mu.Unlock()
+			return w, nil
+		}
+		for _, o := range opts {
+			o(cfg)
+		}
+	}
+}
+
+// Partition makes the connections of the named Worker lose every message
+// from now on, without closing: the network went silent.
+func (c *Cluster) Partition(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.pipes[name] {
+		p.partition()
+	}
+}
+
+// Disconnect closes the connections of the named Worker.
+func (c *Cluster) Disconnect(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.pipes[name] {
+		p.Close()
+	}
+}
+
+// WithProtocolVersion makes a Worker register with another protocol version.
+func WithProtocolVersion(v int) WorkerOption {
+	return func(c *workerConfig) { c.protocolVersion = v }
 }

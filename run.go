@@ -26,6 +26,16 @@ type config struct {
 	startLagLimit                         time.Duration
 	thresholdGrace                        time.Duration
 
+	// minWorkers, expectedWorkers, workerWait and lossTimeout: see
+	// WithMinWorkers, WithExpectedWorkers, WithWorkerWaitTimeout and
+	// WithLossTimeout.
+	minWorkers      int
+	expectedWorkers int
+	workerWait      time.Duration
+	lossTimeout     time.Duration
+	// transport, if set, is where Workers connect: the Run is distributed.
+	transport listener
+
 	// beforeDispatch, if set, is handed to the Worker (see
 	// worker.beforeDispatch).
 	beforeDispatch func()
@@ -42,14 +52,21 @@ const (
 	defaultFinalizeTimeout = 30 * time.Second
 	defaultStartLagLimit   = 100 * time.Millisecond
 	defaultThresholdGrace  = 10 * time.Second
+	defaultMinWorkers      = 1
+	defaultWorkerWait      = 60 * time.Second
+	defaultLossTimeout     = 5 * time.Second
 )
 
 // defaultQuantiles are the quantiles a time point carries unless
 // WithQuantiles says otherwise: p50, p90, p95, p99 and p99.9.
 var defaultQuantiles = []float64{0.5, 0.9, 0.95, 0.99, 0.999}
 
-// WithMix gives the Run the Mix to execute. With a Mix, Run works Local: the
-// process runs a Controller and a Worker connected in-process.
+// WithMix gives the Run the Mix to execute. With a Mix and no Workers to
+// connect to (see WithListener), Run works Local: the process runs a
+// Controller and a Worker connected in-process, the same way a Controller
+// and its Workers work over the network. In a distributed Run the Mix is
+// optional: when given, every Worker must have the same Mix; otherwise the
+// first Worker sets the Mix of the Run.
 func WithMix(m *Mix) Option {
 	return func(c *config) { c.mix = m }
 }
@@ -218,6 +235,56 @@ func WithCleanupTimeout(d time.Duration) Option {
 	}
 }
 
+// WithMinWorkers sets the fewest Workers a distributed Run needs online. A
+// Run does not start with fewer (Run returns ErrTooFewWorkers), and is
+// aborted when fewer remain while it runs (EndTooFewWorkers). The default is
+// 1. Values below 1 are ignored.
+func WithMinWorkers(n int) Option {
+	return func(c *config) {
+		if n >= 1 {
+			c.minWorkers = n
+		}
+	}
+}
+
+// WithExpectedWorkers makes a distributed Run wait until n Workers are
+// online before it starts; it fails with ErrWorkerWaitTimeout if they are
+// not there in time (see WithWorkerWaitTimeout). It is independent of
+// WithMinWorkers; without it, the Run waits for the minimum. Values below 1
+// are ignored.
+func WithExpectedWorkers(n int) Option {
+	return func(c *config) {
+		if n >= 1 {
+			c.expectedWorkers = n
+		}
+	}
+}
+
+// WithWorkerWaitTimeout sets how long a Run waits for the expected Workers
+// (see WithExpectedWorkers). The default is 60 seconds. Non-positive values
+// are ignored.
+func WithWorkerWaitTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.workerWait = d
+		}
+	}
+}
+
+// WithLossTimeout sets how long the Controller and a Worker go without a
+// message from each other before they consider the other lost. A lost
+// Worker stops its load and discards its Virtual Users at once; the
+// Controller lets it go one report period later and divides its load among
+// the other Workers. The default is five seconds. Non-positive values are
+// ignored.
+func WithLossTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.lossTimeout = d
+		}
+	}
+}
+
 // Run executes plan once and blocks until it ends, then returns the Report.
 // A Plan that cannot be carried out is rejected before any load starts. If
 // ctx ends first, Run aborts the Attacks in progress and returns what was
@@ -231,18 +298,21 @@ func WithCleanupTimeout(d time.Duration) Option {
 // configuration file; everything is configured through opts.
 func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	cfg := config{
-		reportInterval: defaultReportInterval,
-		quantiles:      defaultQuantiles,
-		outputTimeout:  defaultOutputTimeout,
-		lateTolerance:  defaultLateTolerance,
-		abortTimeout:   defaultAbortTimeout,
-		finalize:       defaultFinalizeTimeout,
-		startLagLimit:  defaultStartLagLimit,
-		thresholdGrace: defaultThresholdGrace,
-		stepLimit:      defaultStepLimit,
-		categoryLimit:  defaultCategoryLimit,
-		metricLimit:    defaultMetricLimit,
-		cleanupTimeout: defaultCleanupTimeout,
+		reportInterval:  defaultReportInterval,
+		quantiles:       defaultQuantiles,
+		outputTimeout:   defaultOutputTimeout,
+		lateTolerance:   defaultLateTolerance,
+		abortTimeout:    defaultAbortTimeout,
+		finalize:        defaultFinalizeTimeout,
+		startLagLimit:   defaultStartLagLimit,
+		thresholdGrace:  defaultThresholdGrace,
+		stepLimit:       defaultStepLimit,
+		categoryLimit:   defaultCategoryLimit,
+		metricLimit:     defaultMetricLimit,
+		cleanupTimeout:  defaultCleanupTimeout,
+		minWorkers:      defaultMinWorkers,
+		workerWait:      defaultWorkerWait,
+		lossTimeout:     defaultLossTimeout,
 	}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -250,34 +320,43 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	if err := plan.validateForRun(); err != nil {
 		return nil, err
 	}
-	if cfg.mix == nil {
+	local := cfg.transport == nil
+	if local && cfg.mix == nil {
 		return nil, errors.New("ultron: no Mix to run; pass WithMix")
 	}
-	if err := cfg.mix.validate(); err != nil {
-		return nil, err
-	}
-	if err := plan.validateTargets(cfg.mix.names()); err != nil {
-		return nil, err
+	if cfg.mix != nil {
+		if err := cfg.mix.validate(); err != nil {
+			return nil, err
+		}
+		if err := plan.validateTargets(cfg.mix.names()); err != nil {
+			return nil, err
+		}
 	}
 
 	// The nodes outlive ctx: when it ends, the Controller aborts the Run
-	// through the Worker and waits for its last report.
+	// through the Workers and waits for their last report.
 	nodes, stopNodes := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopNodes()
-
-	// Local: one Controller and one Worker over the in-process transport.
-	l := newInProcessListener()
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	w := newWorker(cfg.mix)
-	w.beforeDispatch = cfg.beforeDispatch
-	wg.Go(func() { _ = w.run(nodes, l.Dial()) })
 
-	c := &controller{plan: plan, cfg: &cfg}
+	l := cfg.transport
+	if local {
+		// Local: one Controller and one Worker over the in-process
+		// transport.
+		inProcess := newInProcessListener()
+		defer inProcess.Close()
+		l = inProcess
+		wc := workerConfig{name: "local", oneShot: true, dial: inProcess.Dial, beforeDispatch: cfg.beforeDispatch}
+		wg.Go(func() { _ = runWorker(nodes, cfg.mix, &wc) })
+	}
+
+	c := newController(&cfg)
 	if cfg.onController != nil {
 		cfg.onController(c)
 	}
-	report, err := c.run(ctx, nodes, l)
+	wg.Go(func() { c.serve(nodes, l) })
+	report, err := c.runPlan(ctx, plan)
 	stopNodes()
 	return report, err
 }
