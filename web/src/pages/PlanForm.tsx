@@ -227,7 +227,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
 
         <Folded title="More settings">
           <Surface className="mt-2 grid gap-4 rounded-3xl p-6 shadow-surface sm:grid-cols-2 lg:grid-cols-4">
-            <Num hint="The run waits for them before it starts; 0 waits for the minimum." integer label="Workers to wait for" value={form.expectedWorkers} onChange={(expectedWorkers) => set({ expectedWorkers })} />
+            <Num hint="The run waits for them before it starts; 0 uses the controller's setting, or starts at once if enough workers are online." integer label="Workers to wait for" value={form.expectedWorkers} onChange={(expectedWorkers) => set({ expectedWorkers })} />
             <Num hint="Bound on every attack; 0 for none." label="Attack timeout" unit="ms" value={form.attackTimeoutMs} onChange={(attackTimeoutMs) => set({ attackTimeoutMs })} />
             {form.stages.map((s, i) =>
               s.model === 'closed' ? (
