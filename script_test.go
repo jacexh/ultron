@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -396,4 +398,148 @@ func TestSuccessesAndFailuresHaveSeparateDistributions(t *testing.T) {
 			t.Errorf("largest time point Max = %v, want 1s: it follows the successful Attacks", pointMax)
 		}
 	})
+}
+
+// categorized is an error that names its own Failure category.
+type categorized struct{ code int }
+
+func (e categorized) Error() string           { return fmt.Sprintf("status %d", e.code) }
+func (e categorized) FailureCategory() string { return fmt.Sprintf("http %d", e.code) }
+
+func TestFailuresAreCountedByCategory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		long := strings.Repeat("é", 250)
+		n := 0
+		mix := mixOf(newAttacker("a", func(context.Context) error {
+			n++
+			time.Sleep(time.Second)
+			switch {
+			case n <= 3:
+				return fmt.Errorf("wrapped: %w", categorized{503})
+			case n <= 5:
+				return errors.New(long)
+			case n <= 6:
+				return errors.New("connection refused")
+			}
+			return nil
+		}))
+		report := runLocal(t, closedPlan(1, 7500*time.Millisecond), mix)
+
+		row := attackerRow(t, report, "a")
+		want := []ultron.FailureCategory{{Name: "http 503", Count: 3}, {Name: strings.Repeat("é", 200), Count: 2}, {Name: "connection refused", Count: 1}}
+		if !slices.Equal(row.FailureCategories, want) {
+			t.Errorf("FailureCategories = %v, want %v", row.FailureCategories, want)
+		}
+	})
+}
+
+func TestFailureCategoriesBeyondTheLimitAreCountedAsOtherWithOneWarning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 55 distinct errors; the default limit is 50.
+		n := 0
+		mix := mixOf(newAttacker("a", func(context.Context) error {
+			n++
+			time.Sleep(time.Second)
+			return fmt.Errorf("error %02d", n)
+		}))
+		report := runLocal(t, closedPlan(1, 54500*time.Millisecond), mix)
+
+		row := attackerRow(t, report, "a")
+		if len(row.FailureCategories) != 51 {
+			t.Fatalf("%d categories, want 50 plus %q", len(row.FailureCategories), ultron.OtherName)
+		}
+		if c := row.FailureCategories[0]; c.Name != ultron.OtherName || c.Count != 5 {
+			t.Errorf("most frequent category = %+v, want %s with 5", c, ultron.OtherName)
+		}
+		if w := warningsAbout(report, "Failure categories"); len(w) != 1 {
+			t.Errorf("warnings about Failure categories = %+v, want one", w)
+		}
+	})
+}
+
+// logCounter is a slog handler that counts the records with a message.
+type logCounter struct {
+	msg string
+	n   *atomic.Int32
+}
+
+func (h logCounter) Enabled(context.Context, slog.Level) bool { return true }
+func (h logCounter) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.n.Add(1)
+	}
+	return nil
+}
+func (h logCounter) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h logCounter) WithGroup(string) slog.Handler      { return h }
+
+func TestAPanicIsAFailureOfCategoryPanicAndTheVirtualUserCarriesOn(t *testing.T) {
+	var logged atomic.Int32
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(logCounter{msg: "ultron: Fire panicked", n: &logged}))
+
+	synctest.Test(t, func(t *testing.T) {
+		// One Virtual User panics in every Attack, at 1s, 2s, ..., 25s.
+		mix := mixOf(newAttacker("a", func(context.Context) error {
+			time.Sleep(time.Second)
+			panic("boom")
+		}))
+		report := runLocal(t, closedPlan(1, 24500*time.Millisecond), mix)
+
+		row := attackerRow(t, report, "a")
+		if row.Attacks != 25 || row.Failures != 25 {
+			t.Errorf("Attacks, Failures = %d, %d, want 25, 25", row.Attacks, row.Failures)
+		}
+		if want := []ultron.FailureCategory{{Name: ultron.CategoryPanic, Count: 25}}; !slices.Equal(row.FailureCategories, want) {
+			t.Errorf("FailureCategories = %v, want %v", row.FailureCategories, want)
+		}
+		// The stack is logged at most once per 10s: at 1s, 11s and 21s.
+		if got := logged.Load(); got != 3 {
+			t.Errorf("panics logged = %d, want 3", got)
+		}
+	})
+}
+
+func TestAnAttackFailingAfterItsTimeoutIsAFailureOfCategoryTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// "polite" gives up when ctx ends; "stubborn" ignores ctx and
+		// succeeds after 2s all the same: it is not stopped.
+		mix := mixOf(
+			newAttacker("polite", func(ctx context.Context) error {
+				select {
+				case <-time.After(2 * time.Second):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}),
+			newAttacker("stubborn", sleeping(2*time.Second)),
+		)
+		plan := closedPlan(2, 3*time.Second)
+		plan.SetAttackTimeout(500 * time.Millisecond)
+		report := runLocal(t, plan, mix)
+
+		polite := attackerRow(t, report, "polite")
+		if polite.Failures == 0 || polite.Failures != polite.Attacks {
+			t.Errorf("polite Attacks, Failures = %d, %d, want all Failures", polite.Attacks, polite.Failures)
+		}
+		if want := []ultron.FailureCategory{{Name: ultron.CategoryTimeout, Count: polite.Failures}}; !slices.Equal(polite.FailureCategories, want) {
+			t.Errorf("polite FailureCategories = %v, want %v", polite.FailureCategories, want)
+		}
+		if f := polite.FailureServiceTime; f == nil || f.Max() != 500*time.Millisecond {
+			t.Errorf("polite FailureServiceTime = %+v, want 500ms", f)
+		}
+		stubborn := attackerRow(t, report, "stubborn")
+		if stubborn.Attacks == 0 || stubborn.Failures != 0 || stubborn.ServiceTime.Max() != 2*time.Second {
+			t.Errorf("stubborn Attacks, Failures, max = %d, %d, %v; want some, 0, 2s", stubborn.Attacks, stubborn.Failures, stubborn.ServiceTime.Max())
+		}
+	})
+}
+
+func TestRunRejectsANegativeAttackTimeout(t *testing.T) {
+	plan := closedPlan(1, time.Second)
+	plan.SetAttackTimeout(-time.Second)
+	if _, err := ultron.Run(t.Context(), plan, ultron.WithMix(mixOf(newAttacker("a", sleeping(time.Second))))); err == nil {
+		t.Error("Run accepted a negative Attack timeout")
+	}
 }
