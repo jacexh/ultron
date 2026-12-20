@@ -1,11 +1,11 @@
-module github.com/wosai/ultron/attacker/mqtt/v2
+module github.com/jacexh/ultron/attacker/mqtt/v2
 
 go 1.18
 
 require (
 	github.com/eclipse/paho.mqtt.golang v1.4.1
 	github.com/google/uuid v1.3.0
-	github.com/wosai/ultron/v2 v2.5.8
+	github.com/jacexh/ultron/v2 v2.5.8
 )
 
 require (
@@ -41,3 +41,5 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.0.0 // indirect
 	gopkg.in/yaml.v2 v2.3.0 // indirect
 )
+
+replace github.com/jacexh/ultron/v2 => ../..

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wosai/ultron/v2/pkg/statistics"
+	"github.com/jacexh/ultron/v2/pkg/statistics"
 )
 
 func TestTerminalTabl(t *testing.T) {

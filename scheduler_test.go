@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/wosai/ultron/v2/pkg/genproto"
+	"github.com/jacexh/ultron/v2/pkg/genproto"
 )
 
 func TestScheduler_Start(t *testing.T) {

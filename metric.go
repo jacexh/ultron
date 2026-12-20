@@ -5,7 +5,7 @@ import (
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/wosai/ultron/v2/pkg/statistics"
+	"github.com/jacexh/ultron/v2/pkg/statistics"
 )
 
 type (

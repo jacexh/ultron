@@ -94,7 +94,7 @@ jobs:
           git config --global user.name 'Github Action'
           git config --global user.email 'jacexh@users.noreply.github.com'
           set +e
-          git commit -am 'Automated bump github.com/wosai/ultron/v2 to ${{ github.ref_name }} in sub packages'
+          git commit -am 'Automated bump github.com/jacexh/ultron/v2 to ${{ github.ref_name }} in sub packages'
           for package in ${{ steps.sync.outputs.packages }}
           do
             git tag $package/${{ github.ref_name }}

@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wosai/ultron/v2/pkg/statistics"
+	"github.com/jacexh/ultron/v2/pkg/statistics"
 	"go.uber.org/zap"
 )
 

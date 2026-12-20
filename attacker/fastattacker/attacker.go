@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
-	"github.com/wosai/ultron/v2"
+	"github.com/jacexh/ultron/v2"
 )
 
 type (
@@ -26,7 +26,7 @@ type (
 	FastHTTPAttackerOption func(*FastHTTPAttacker)
 )
 
-const defaultUserAgent = "github.com/wosai/ultron"
+const defaultUserAgent = "github.com/jacexh/ultron"
 
 var (
 	defaultFastHTTPClient = &fasthttp.Client{

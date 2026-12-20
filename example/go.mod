@@ -1,10 +1,10 @@
-module github.com/wosai/ultron/example/v2
+module github.com/jacexh/ultron/example/v2
 
 go 1.18
 
 require (
-	github.com/wosai/ultron/handler/influxdbv1/v2 v2.4.5
-	github.com/wosai/ultron/v2 v2.5.8
+	github.com/jacexh/ultron/handler/influxdbv1/v2 v2.4.5
+	github.com/jacexh/ultron/v2 v2.5.8
 	go.uber.org/automaxprocs v1.5.3
 	google.golang.org/grpc v1.56.3
 )
@@ -42,3 +42,7 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.0.0 // indirect
 	gopkg.in/yaml.v2 v2.3.0 // indirect
 )
+
+replace github.com/jacexh/ultron/v2 => ..
+
+replace github.com/jacexh/ultron/handler/influxdbv1/v2 => ../handler/influxdbv1

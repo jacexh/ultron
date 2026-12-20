@@ -7,7 +7,7 @@
 package genproto
 
 import (
-	statistics "github.com/wosai/ultron/v2/pkg/statistics"
+	statistics "github.com/jacexh/ultron/v2/pkg/statistics"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	emptypb "google.golang.org/protobuf/types/known/emptypb"

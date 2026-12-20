@@ -1,11 +1,11 @@
-module github.com/wosai/ultron/handler/influxdbv1/v2
+module github.com/jacexh/ultron/handler/influxdbv1/v2
 
 go 1.18
 
 require (
 	github.com/influxdata/influxdb1-client v0.0.0-20200827194710-b269163b24ab
+	github.com/jacexh/ultron/v2 v2.5.8
 	github.com/stretchr/testify v1.7.1
-	github.com/wosai/ultron/v2 v2.5.8
 	go.uber.org/zap v1.19.1
 )
 
@@ -44,3 +44,5 @@ require (
 	gopkg.in/yaml.v2 v2.3.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/jacexh/ultron/v2 => ../..

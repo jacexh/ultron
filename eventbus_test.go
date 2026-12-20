@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/wosai/ultron/v2/pkg/statistics"
+	"github.com/jacexh/ultron/v2/pkg/statistics"
 )
 
 func testResultHandleFunc(ctx context.Context, ret statistics.AttackResult) {

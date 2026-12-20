@@ -9,7 +9,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/google/uuid"
-	"github.com/wosai/ultron/v2"
+	"github.com/jacexh/ultron/v2"
 )
 
 type (
