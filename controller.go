@@ -95,6 +95,9 @@ type runRequest struct {
 	// expected, when positive, replaces the expected number of Workers
 	// of the configuration for this Run.
 	expected int
+	// oneShot marks the Run of Run, whose Workers connect only once it is
+	// requested.
+	oneShot bool
 	// started, if not nil, is closed when the Run starts.
 	started chan struct{}
 }
@@ -181,7 +184,7 @@ type inbound struct {
 // runPlan carries out plan over the Workers of the Controller and returns
 // its Report. When ctx ends, the Run is aborted.
 func (c *controller) runPlan(ctx context.Context, plan *Plan) (*Report, error) {
-	return c.submit(&runRequest{ctx: ctx, plan: plan})
+	return c.submit(&runRequest{ctx: ctx, plan: plan, oneShot: true})
 }
 
 // submit hands q to the loop and waits for the outcome of its Run.
@@ -556,16 +559,21 @@ func (c *controller) onlineIndexes() []int {
 	return out
 }
 
-// wantWorkers is how many Workers the Run q asks for waits for before it
-// starts.
+// wantWorkers is how many Workers the Run q waits for before it starts: the
+// expected number of the request or of the configuration, else the minimum
+// for a one-shot Run, which opened its listener itself, and for a Local one,
+// whose Worker connects in-process. 0 means the Run does not wait: it
+// starts at once, or is refused with fewer Workers online than the minimum.
 func (c *controller) wantWorkers(q *runRequest) int {
-	if q.expected > 0 {
+	switch {
+	case q.expected > 0:
 		return q.expected
-	}
-	if c.cfg.expectedWorkers > 0 {
+	case c.cfg.expectedWorkers > 0:
 		return c.cfg.expectedWorkers
+	case q.oneShot || c.cfg.local():
+		return c.cfg.minWorkers
 	}
-	return c.cfg.minWorkers
+	return 0
 }
 
 // request starts a Run, or makes it wait for the expected Workers.

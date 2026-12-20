@@ -617,9 +617,19 @@ func TestWorkerListShowsWhoIsOnlineAndWhoLeftTheRun(t *testing.T) {
 	if len(d.Mix) != 0 {
 		t.Errorf("Mix without Workers = %+v, want none", d.Mix)
 	}
+	// Nothing asks the Run to wait for Workers: it is refused at once.
+	started := time.Now()
 	status, body := call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": endless})
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "fewer Workers online than the minimum") {
+		t.Errorf("POST /api/v1/run without Workers: status %d: %s; want 503, too few Workers", status, body)
+	}
+	if waited := time.Since(started); waited >= 100*time.Millisecond {
+		t.Errorf("refused after %v, want at once", waited)
+	}
+	// Asked to wait, it waits for the Workers it expects.
+	status, body = call(t, srv, http.MethodPost, "/api/v1/run", map[string]any{"plan": endless, "expectedWorkers": 1})
 	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "timed out waiting") {
-		t.Errorf("POST /api/v1/run without Workers: status %d: %s; want 503", status, body)
+		t.Errorf("POST /api/v1/run expecting a Worker: status %d: %s; want 503, timed out", status, body)
 	}
 
 	stream := subscribe(t, srv)

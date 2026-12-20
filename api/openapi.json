@@ -434,7 +434,7 @@
           },
           "expectedWorkers": {
             "type": "integer",
-            "description": "How many Workers a Run waits for by default; 0 means the minimum number of Workers."
+            "description": "How many Workers a Run waits for by default. 0 means it does not wait: it starts with the Workers online, or is refused (503) when they are fewer than the minimum."
           }
         },
         "required": [

@@ -259,8 +259,11 @@ func WithMinWorkers(n int) Option {
 // WithExpectedWorkers makes a distributed Run wait until n Workers are
 // online before it starts; it fails with ErrWorkerWaitTimeout if they are
 // not there in time (see WithWorkerWaitTimeout). It is independent of
-// WithMinWorkers; without it, the Run waits for the minimum. Values below 1
-// are ignored.
+// WithMinWorkers. Without it, the Run of Run waits for the minimum, since its
+// Workers can only connect once it began; a Run submitted to a resident
+// Controller does not wait: it starts with the Workers online, or is refused
+// at once with ErrTooFewWorkers when they are fewer than the minimum.
+// Values below 1 are ignored.
 func WithExpectedWorkers(n int) Option {
 	return func(c *config) {
 		if n >= 1 {

@@ -189,7 +189,8 @@ type defaultsDoc struct {
 	// Mix is the Mix of the Runs: the Controller's, else that of the
 	// Workers online; empty while there is neither.
 	Mix []mixEntryDoc `json:"mix"`
-	// ExpectedWorkers is how many Workers a Run waits for by default.
+	// ExpectedWorkers is how many Workers a Run waits for by default; 0
+	// means it does not wait.
 	ExpectedWorkers int `json:"expectedWorkers"`
 }
 
