@@ -13,9 +13,14 @@ type Option func(*config)
 type config struct {
 	mix            *Mix
 	reportInterval time.Duration
+	quantiles      []float64
 }
 
 const defaultReportInterval = time.Second
+
+// defaultQuantiles are the quantiles a time point carries unless
+// WithQuantiles says otherwise: p50, p90, p95, p99 and p99.9.
+var defaultQuantiles = []float64{0.5, 0.9, 0.95, 0.99, 0.999}
 
 // WithMix gives the Run the Mix to execute. With a Mix, Run works Local: the
 // process runs a Controller and a Worker connected in-process.
@@ -33,6 +38,20 @@ func WithReportInterval(d time.Duration) Option {
 	}
 }
 
+// WithQuantiles sets the quantiles of the Service Time that every time point
+// carries, each in [0, 1]. The default is p50, p90, p95, p99 and p99.9.
+// Values outside [0, 1] are ignored.
+func WithQuantiles(qs ...float64) Option {
+	return func(c *config) {
+		c.quantiles = c.quantiles[:0:0]
+		for _, q := range qs {
+			if q >= 0 && q <= 1 {
+				c.quantiles = append(c.quantiles, q)
+			}
+		}
+	}
+}
+
 // Run executes plan once and blocks until it ends, then returns the Report.
 // A Plan that cannot be carried out is rejected before any load starts. If
 // ctx ends first, Run aborts the Attacks in progress and returns what was
@@ -41,7 +60,7 @@ func WithReportInterval(d time.Duration) Option {
 // Run never exits the process and reads no command line, environment or
 // configuration file; everything is configured through opts.
 func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
-	cfg := config{reportInterval: defaultReportInterval}
+	cfg := config{reportInterval: defaultReportInterval, quantiles: defaultQuantiles}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
@@ -65,7 +84,7 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	w := newWorker(cfg.mix)
 	wg.Go(func() { _ = w.run(ctx, l.Dial()) })
 
-	c := &controller{plan: plan, reportInterval: cfg.reportInterval}
+	c := &controller{plan: plan, cfg: &cfg}
 	report, err := c.run(ctx, l)
 	cancel()
 	return report, err

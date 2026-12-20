@@ -91,6 +91,18 @@ func attackerRow(t *testing.T, report *ultron.Report, name string) ultron.Attack
 	return ultron.AttackerReport{}
 }
 
+// segmentRow finds the row of the named Attacker in a segment.
+func segmentRow(t *testing.T, seg *ultron.SegmentReport, name string) ultron.AttackerReport {
+	t.Helper()
+	for _, row := range seg.Attackers {
+		if row.Name == name {
+			return row
+		}
+	}
+	t.Fatalf("segment has no row for attacker %q", name)
+	return ultron.AttackerReport{}
+}
+
 // assertNear fails unless got is within relative error rel of want.
 func assertNear[T ~int64 | ~float64](t *testing.T, what string, got, want T, rel float64) {
 	t.Helper()

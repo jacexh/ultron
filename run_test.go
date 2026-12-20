@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -164,8 +165,13 @@ func TestRunStopsWhenContextEnds(t *testing.T) {
 
 func TestRunRejectsPlansItCannotCarryOut(t *testing.T) {
 	attacker := newAttacker("a", sleeping(time.Millisecond))
-	twoStages := closedPlan(1, time.Second)
-	twoStages.AddStages(twoStages.Stages()...)
+	closed := func(c int, ramp time.Duration) ultron.ClosedModel {
+		return ultron.ClosedModel{Concurrency: c, Ramp: ramp}
+	}
+	endlessFirst := planOf(
+		ultron.Stage{Load: closed(1, 0)},
+		ultron.Stage{Load: closed(1, 0), Exit: ultron.ExitAfter(time.Second)},
+	)
 	duplicate := ultron.NewMix()
 	duplicate.Add(attacker, 1)
 	duplicate.Add(attacker, 1)
@@ -176,16 +182,19 @@ func TestRunRejectsPlansItCannotCarryOut(t *testing.T) {
 		plan *ultron.Plan
 		mix  *ultron.Mix
 	}{
-		"nil plan":           {nil, mixOf(attacker)},
-		"no stage":           {ultron.NewPlan("empty"), mixOf(attacker)},
-		"no load model":      {planOf(ultron.Stage{Exit: ultron.ExitAfter(time.Second)}), mixOf(attacker)},
-		"zero concurrency":   {closedPlan(0, time.Second), mixOf(attacker)},
-		"no exit condition":  {planOf(ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}}), mixOf(attacker)},
-		"two stages":         {twoStages, mixOf(attacker)},
-		"no mix":             {closedPlan(1, time.Second), nil},
-		"empty mix":          {closedPlan(1, time.Second), ultron.NewMix()},
-		"duplicate attacker": {closedPlan(1, time.Second), duplicate},
-		"zero weight":        {closedPlan(1, time.Second), zeroWeight},
+		"nil plan":                       {nil, mixOf(attacker)},
+		"no stage":                       {ultron.NewPlan("empty"), mixOf(attacker)},
+		"no load model":                  {planOf(ultron.Stage{Exit: ultron.ExitAfter(time.Second)}), mixOf(attacker)},
+		"negative concurrency":           {closedPlan(-1, time.Second), mixOf(attacker)},
+		"zero concurrency until a count": {planOf(ultron.Stage{Load: closed(0, 0), Exit: ultron.ExitAfterAttacks(10)}), mixOf(attacker)},
+		"negative ramp":                  {planOf(ultron.Stage{Load: closed(1, -time.Second), Exit: ultron.ExitAfter(time.Second)}), mixOf(attacker)},
+		"negative think time":            {planOf(ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1, ThinkTime: -time.Second}, Exit: ultron.ExitAfter(time.Second)}), mixOf(attacker)},
+		"no exit condition, last stage":  {planOf(ultron.Stage{Load: closed(1, 0)}), mixOf(attacker)},
+		"no exit condition, not last":    {endlessFirst, mixOf(attacker)},
+		"no mix":                         {closedPlan(1, time.Second), nil},
+		"empty mix":                      {closedPlan(1, time.Second), ultron.NewMix()},
+		"duplicate attacker":             {closedPlan(1, time.Second), duplicate},
+		"zero weight":                    {closedPlan(1, time.Second), zeroWeight},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var opts []ultron.Option
@@ -197,5 +206,19 @@ func TestRunRejectsPlansItCannotCarryOut(t *testing.T) {
 				t.Errorf("Run = %v, %v; want a nil Report and an error", report, err)
 			}
 		})
+	}
+}
+
+func TestRunRejectsARampNotShorterThanItsStageAndNamesTheStage(t *testing.T) {
+	plan := planOf(
+		ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1, Ramp: time.Second}, Exit: ultron.ExitAfter(2 * time.Second)},
+		ultron.Stage{Load: ultron.ClosedModel{Concurrency: 2, Ramp: 3 * time.Second}, Exit: ultron.ExitAfter(3 * time.Second).Or(ultron.ExitAfterAttacks(100))},
+	)
+	report, err := ultron.Run(t.Context(), plan, ultron.WithMix(mixOf(newAttacker("a", sleeping(time.Millisecond)))))
+	if err == nil || report != nil {
+		t.Fatalf("Run = %v, %v; want a nil Report and an error", report, err)
+	}
+	if !strings.Contains(err.Error(), "stage 1") {
+		t.Errorf("error %q does not name stage 1", err)
 	}
 }

@@ -24,25 +24,67 @@ type LoadModel interface {
 	isLoadModel()
 }
 
-// ClosedModel applies load with a fixed number of concurrent Virtual Users;
-// each Virtual User starts its next Attack only after the previous one
-// completed.
+// ClosedModel applies load with a number of concurrent Virtual Users; each
+// Virtual User starts its next Attack only after the previous one completed.
 type ClosedModel struct {
-	// Concurrency is the number of active Virtual Users across the whole Mix.
+	// Concurrency is the number of active Virtual Users across the whole Mix
+	// once the Ramp is over.
 	Concurrency int
+	// Ramp is how long the load takes to move linearly from the level the
+	// previous Stage ended at (0 for the first Stage) to Concurrency. Virtual
+	// Users are added or removed one at a time, evenly spread over the Ramp.
+	// Zero means the Stage starts at Concurrency.
+	Ramp time.Duration
+	// ThinkTime is how long a Virtual User waits between two Attacks.
+	ThinkTime time.Duration
 }
 
 func (ClosedModel) isLoadModel() {}
 
-// ExitCondition ends a Stage. The zero value never ends it.
+// ExitCondition ends a Stage: after a duration, after a number of completed
+// Attacks, or whichever comes first when both are set. The zero value never
+// ends the Stage, which runs until the user stops it.
 type ExitCondition struct {
 	duration time.Duration
+	attacks  uint64
 }
 
-// ExitAfter ends the Stage once d has passed since the Stage started.
+// ExitAfter ends the Stage once d has passed since the Stage started, Ramp
+// included.
 func ExitAfter(d time.Duration) ExitCondition {
 	return ExitCondition{duration: max(d, 0)}
 }
+
+// ExitAfterAttacks ends the Stage once n Attacks started in it have
+// completed, successful or not. The check is not exact: the actual number
+// may exceed n by about the Attacks completed in one report period plus
+// those in progress at that moment. The Report gives the actual number.
+func ExitAfterAttacks(n uint64) ExitCondition {
+	return ExitCondition{attacks: n}
+}
+
+// Or returns an Exit Condition that is met as soon as either e or o is. Where
+// both set the same kind of condition, the one met first applies.
+func (e ExitCondition) Or(o ExitCondition) ExitCondition {
+	if o.duration > 0 && (e.duration == 0 || o.duration < e.duration) {
+		e.duration = o.duration
+	}
+	if o.attacks > 0 && (e.attacks == 0 || o.attacks < e.attacks) {
+		e.attacks = o.attacks
+	}
+	return e
+}
+
+// Duration returns the duration after which the Stage ends, or 0 if there is
+// none.
+func (e ExitCondition) Duration() time.Duration { return e.duration }
+
+// Attacks returns the number of completed Attacks after which the Stage ends,
+// or 0 if there is none.
+func (e ExitCondition) Attacks() uint64 { return e.attacks }
+
+// endless reports whether the condition never ends the Stage.
+func (e ExitCondition) endless() bool { return e.duration == 0 && e.attacks == 0 }
 
 // NewPlan returns an empty Plan with the given name.
 func NewPlan(name string) *Plan {
@@ -64,29 +106,96 @@ func (p *Plan) Stages() []Stage {
 	return append([]Stage(nil), p.stages...)
 }
 
-// validateForRun rejects a Plan that a one-shot Run cannot carry out.
-func (p *Plan) validateForRun() error {
+// validate rejects a Plan that cannot be carried out by any kind of Run.
+func (p *Plan) validate() error {
 	if p == nil {
 		return errors.New("ultron: the Plan is nil")
 	}
-	switch len(p.stages) {
-	case 0:
+	if len(p.stages) == 0 {
 		return fmt.Errorf("ultron: plan %q has no Stage", p.name)
-	case 1:
-	default:
-		return fmt.Errorf("ultron: plan %q has %d Stages; only a single Stage is supported so far", p.name, len(p.stages))
 	}
 	for i, s := range p.stages {
+		fail := func(format string, args ...any) error {
+			return fmt.Errorf("ultron: stage %d of plan %q: %s", i, p.name, fmt.Sprintf(format, args...))
+		}
 		closed, ok := s.Load.(ClosedModel)
 		if !ok {
-			return fmt.Errorf("ultron: stage %d of plan %q has no Load Model", i, p.name)
+			return fail("no Load Model")
 		}
-		if closed.Concurrency <= 0 {
-			return fmt.Errorf("ultron: stage %d of plan %q: Concurrency must be positive, got %d", i, p.name, closed.Concurrency)
-		}
-		if s.Exit.duration <= 0 {
-			return fmt.Errorf("ultron: stage %d of plan %q has no Exit Condition, so a one-shot Run would never end", i, p.name)
+		switch {
+		case closed.Concurrency < 0:
+			return fail("Concurrency must not be negative, got %d", closed.Concurrency)
+		case closed.Concurrency == 0 && s.Exit.duration == 0:
+			return fail("Concurrency 0 can only end after a duration")
+		case closed.Ramp < 0:
+			return fail("Ramp must not be negative, got %v", closed.Ramp)
+		case closed.ThinkTime < 0:
+			return fail("Think Time must not be negative, got %v", closed.ThinkTime)
+		case s.Exit.duration > 0 && closed.Ramp >= s.Exit.duration:
+			return fail("Ramp %v is not shorter than the Stage's duration %v, so the Stage would have no Steady segment", closed.Ramp, s.Exit.duration)
+		case s.Exit.endless() && i != len(p.stages)-1:
+			return fail("no Exit Condition; only the last Stage may run until stopped")
 		}
 	}
 	return nil
+}
+
+// validateForRun rejects a Plan that a one-shot Run cannot carry out.
+func (p *Plan) validateForRun() error {
+	if err := p.validate(); err != nil {
+		return err
+	}
+	if last := len(p.stages) - 1; p.stages[last].Exit.endless() {
+		return fmt.Errorf("ultron: stage %d of plan %q has no Exit Condition, so a one-shot Run would never end", last, p.name)
+	}
+	return nil
+}
+
+// closedLevel is the Concurrency of a Closed Model Ramp from `from` to `to`
+// over ramp, at t since the Stage started. The level changes by one at each
+// of the instants k·ramp/|to-from|, k = 1..|to-from|.
+func closedLevel(from, to int, ramp, t time.Duration) int {
+	if t >= ramp || from == to {
+		return to
+	}
+	steps := rampSteps(abs(to-from), ramp, t)
+	if to > from {
+		return from + steps
+	}
+	return from - steps
+}
+
+// nextLevelChange returns when, after t, a Closed Model Ramp changes its level
+// next. It returns ramp when no change is left before the Ramp ends.
+func nextLevelChange(from, to int, ramp, t time.Duration) time.Duration {
+	if t >= ramp || from == to {
+		return ramp
+	}
+	n := abs(to - from)
+	return min(rampStepTime(n, ramp, rampSteps(n, ramp, t)+1), ramp)
+}
+
+// rampSteps is how many of the n evenly spread steps of a ramp have happened
+// at t.
+func rampSteps(n int, ramp, t time.Duration) int {
+	k := int(float64(n) * float64(t) / float64(ramp))
+	for k > 0 && rampStepTime(n, ramp, k) > t {
+		k--
+	}
+	for k < n && rampStepTime(n, ramp, k+1) <= t {
+		k++
+	}
+	return k
+}
+
+// rampStepTime is when the k-th of the n steps of a ramp happens: k·ramp/n.
+func rampStepTime(n int, ramp time.Duration, k int) time.Duration {
+	return time.Duration(float64(ramp) * (float64(k) / float64(n)))
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }

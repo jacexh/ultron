@@ -44,14 +44,33 @@ type welcome struct {
 	reportInterval time.Duration
 }
 
-// stageShare tells a Worker its share of a Stage's load.
+// stageShare tells a Worker its share of a Stage's load. Starting a Stage,
+// Rebalance and a Worker joining mid-Stage all use it: the Worker jumps to
+// where the share's curve is after elapsed, without a transition of its own.
+// Receiving it closes the segments of the Stage the Worker ran before.
 type stageShare struct {
-	stage       int
-	concurrency int
+	stage int
+	// from and to are the Worker's Concurrency at the start and at the end
+	// of the Ramp.
+	from, to  int
+	ramp      time.Duration
+	thinkTime time.Duration
+	// elapsed is how long ago the Stage started. A duration rather than a
+	// point in time, so the Worker does not depend on clocks agreeing.
+	elapsed time.Duration
+}
+
+// segments returns the keys of the segments of the shared Stage.
+func (s *stageShare) segments() []segmentKey {
+	keys := make([]segmentKey, 0, 2)
+	if s.ramp > 0 {
+		keys = append(keys, segmentKey{stage: s.stage, phase: PhaseRamp})
+	}
+	return append(keys, segmentKey{stage: s.stage, phase: PhaseSteady})
 }
 
 // stopOrder tells a Worker to let its Virtual Users finish their current
-// Attack and stop.
+// Attack and stop. It closes the segments of the Stage the Worker ran.
 type stopOrder struct{}
 
 // statsReport carries what a Worker recorded during one report period. The
@@ -59,9 +78,11 @@ type stopOrder struct{}
 type statsReport struct {
 	seq   uint64 // 1, 2, 3, ... per Worker
 	stats statsSet
-	// done means the Worker's Virtual Users have stopped and no more data
-	// follows.
-	done bool
+	// finished lists the segments the Worker will send no more data for: no
+	// new Attack can start in them and the last one has completed. A
+	// Worker lists every segment of a Stage once the Stage is over for it,
+	// including segments it never started an Attack in.
+	finished []segmentKey
 }
 
 // conn is one end of a Worker↔Controller message stream.
