@@ -223,7 +223,9 @@ func WithCleanupTimeout(d time.Duration) Option {
 // ctx ends first, Run aborts the Attacks in progress and returns what was
 // reported so far together with the cause: the Attacks in progress are
 // cancelled through their ctx, do not count, and the Report gives how many
-// there were.
+// there were. A Threshold set to AbortOnFail aborts the Run the same way,
+// but Run then returns no error: the Report says which Threshold did it.
+// ExitCode turns the outcome into a process exit code.
 //
 // Run never exits the process and reads no command line, environment or
 // configuration file; everything is configured through opts.
