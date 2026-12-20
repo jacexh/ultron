@@ -1,8 +1,9 @@
 go 1.25
 
-// The sub-modules attacker/* and example still target v2 and are left out
-// of the workspace until they are ported to v3.
+// The sub-modules attacker/* still target v2 and are left out of the
+// workspace until they are ported to v3.
 use (
 	.
+	./example
 	./handler/influxdbv1
 )

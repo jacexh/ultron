@@ -1,46 +1,32 @@
+// Benchmark measures how many Attacks per second a single process drives
+// with Attacks that do nothing but wait.
 package main
 
 import (
 	"context"
+	"os"
 	"time"
-	"runtime"
 
-	"github.com/jacexh/ultron/v2"
+	"github.com/jacexh/ultron/v3"
 )
 
-type benchmarkAttacker struct {
-	name string
-}
+type benchmarkAttacker struct{}
 
-func (b *benchmarkAttacker) Name() string {
-	return b.name
-}
+func (benchmarkAttacker) Name() string { return "benchmark" }
 
-func (b *benchmarkAttacker) Fire(_ context.Context) error {
+func (benchmarkAttacker) Fire(context.Context) error {
 	time.Sleep(10 * time.Millisecond)
 	return nil
 }
 
 func main() {
-	runtime.GOMAXPROCS(1)
-	runner := ultron.NewLocalRunner()
-	task := ultron.NewTask()
-	task.Add(&benchmarkAttacker{name: "benchmark"}, 1)
-	runner.Assign(task)
-
-	plan := ultron.NewPlan("benchmark test")
-	plan.AddStages(
-		&ultron.V1StageConfig{ConcurrentUsers: 20000, Duration: 300 * time.Second, RampUpPeriod: 50},
-		// &ultron.V1StageConfig{ConcurrentUsers: 100, Requests: 500000, RampUpPeriod: 5},
-	)
-
-	if err := runner.Launch(); err != nil {
-		panic(err)
-	}
-
-	if err := runner.StartPlan(plan); err != nil {
-		panic(err)
-	}
-
-	select {}
+	mix := ultron.NewMix()
+	mix.Add(benchmarkAttacker{}, 1)
+	plan := ultron.NewPlan("benchmark")
+	plan.AddStages(ultron.Stage{
+		Load: ultron.ClosedModel{Concurrency: 20000, Ramp: 50 * time.Second},
+		Exit: ultron.ExitAfter(5 * time.Minute),
+	})
+	report, err := ultron.Run(context.Background(), plan, ultron.WithMix(mix), ultron.WithOutput(ultron.NewConsoleOutput(os.Stdout)))
+	os.Exit(ultron.ExitCode(report, err))
 }
