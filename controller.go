@@ -310,11 +310,21 @@ func (c *controller) serve(ctx context.Context, l listener) {
 	}
 }
 
+// timerC is the channel of t, or nil, which never delivers, when there is
+// no timer.
 func timerC(t *time.Timer) <-chan time.Time {
 	if t == nil {
 		return nil
 	}
 	return t.C
+}
+
+// stopTimer stops the timer *t, if any, and clears it.
+func stopTimer(t **time.Timer) {
+	if *t != nil {
+		(*t).Stop()
+		*t = nil
+	}
 }
 
 // shutdown ends the Run in progress, if any, and lets every Worker go.
@@ -640,10 +650,7 @@ func (c *controller) startRun(q *runRequest) {
 // startStage starts Stage i, or stops the Workers when no Stage is left.
 func (c *controller) startStage(i int, now time.Time) {
 	r := c.run
-	if r.exit != nil {
-		r.exit.Stop()
-		r.exit = nil
-	}
+	stopTimer(&r.exit)
 	c.mu.Lock()
 	share := c.state.startStage(i, now)
 	if share != nil {
@@ -747,10 +754,7 @@ func (c *controller) abort(now time.Time) {
 	r := c.run
 	r.aborted, r.cancelled = true, nil
 	r.stopping = true
-	if r.exit != nil {
-		r.exit.Stop()
-		r.exit = nil
-	}
+	stopTimer(&r.exit)
 	c.mu.Lock()
 	c.state.abort(now)
 	c.mu.Unlock()
@@ -782,10 +786,7 @@ func (c *controller) afterSegmentsChanged(now time.Time) {
 		c.end(now)
 		return
 	}
-	if r.finalize != nil {
-		r.finalize.Stop()
-		r.finalize = nil
-	}
+	stopTimer(&r.finalize)
 	if ok {
 		r.finalize = time.NewTimer(max(next.Sub(now), 0))
 	}

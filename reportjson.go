@@ -139,30 +139,6 @@ func (m OpenModel) MarshalJSON() ([]byte, error) {
 	}{modelOpen, plain(m)})
 }
 
-// decodeLoadModel reads a Load Model that its MarshalJSON wrote.
-func decodeLoadModel(b []byte) (LoadModel, error) {
-	if string(b) == "null" {
-		return nil, nil
-	}
-	var kind struct{ Model string }
-	if err := json.Unmarshal(b, &kind); err != nil {
-		return nil, err
-	}
-	switch kind.Model {
-	case modelClosed:
-		var m ClosedModel
-		type plain ClosedModel
-		err := json.Unmarshal(b, (*plain)(&m))
-		return m, err
-	case modelOpen:
-		var m OpenModel
-		type plain OpenModel
-		err := json.Unmarshal(b, (*plain)(&m))
-		return m, err
-	}
-	return nil, fmt.Errorf("ultron: unknown Load Model %q", kind.Model)
-}
-
 // UnmarshalJSON reads a StageReport, Load Model included.
 func (s *StageReport) UnmarshalJSON(b []byte) error {
 	type plain StageReport
@@ -173,9 +149,9 @@ func (s *StageReport) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return err
 	}
-	load, err := decodeLoadModel(v.Load)
+	load, err := decodeLoad(v.Load, json.Unmarshal)
 	if err != nil {
-		return err
+		return fmt.Errorf("ultron: %w", err)
 	}
 	*s = StageReport(v.plain)
 	s.Load = load
@@ -214,31 +190,45 @@ func decodeSketch(b []byte) (*ddsketch.DDSketch, error) {
 	return s, nil
 }
 
-// MarshalJSON gives the count, sum, minimum, maximum and mean of the
-// durations, their value at the quantiles the Run was configured with, and
-// the whole distribution in "Sketch".
-func (d *Distribution) MarshalJSON() ([]byte, error) {
-	v := distributionJSON[time.Duration]{Count: d.count, Sum: d.sum, Min: d.min, Max: d.max, Mean: d.Mean(), Sketch: encodeSketch(d.sketch)}
-	for _, q := range d.reportQuantiles() {
-		v.Quantiles = append(v.Quantiles, quantileJSON[time.Duration]{q, d.Quantile(q)})
+// marshalDistribution writes a distribution: its count, sum, minimum, maximum
+// and mean, its value at each of qs (at gives it), and its sketch.
+func marshalDistribution[V any](count uint64, sum, min, max, mean V, sketch *ddsketch.DDSketch, qs []float64, at func(float64) V) ([]byte, error) {
+	v := distributionJSON[V]{Count: count, Sum: sum, Min: min, Max: max, Mean: mean, Sketch: encodeSketch(sketch)}
+	for _, q := range qs {
+		v.Quantiles = append(v.Quantiles, quantileJSON[V]{q, at(q)})
 	}
 	return json.Marshal(v)
 }
 
+// unmarshalDistribution reads what marshalDistribution wrote, returning the
+// decoded sketch and the quantiles listed.
+func unmarshalDistribution[V any](b []byte) (v distributionJSON[V], sketch *ddsketch.DDSketch, qs []float64, err error) {
+	if err := json.Unmarshal(b, &v); err != nil {
+		return v, nil, nil, err
+	}
+	if sketch, err = decodeSketch(v.Sketch); err != nil {
+		return v, nil, nil, err
+	}
+	for _, q := range v.Quantiles {
+		qs = append(qs, q.Quantile)
+	}
+	return v, sketch, qs, nil
+}
+
+// MarshalJSON gives the count, sum, minimum, maximum and mean of the
+// durations, their value at the quantiles the Run was configured with, and
+// the whole distribution in "Sketch".
+func (d *Distribution) MarshalJSON() ([]byte, error) {
+	return marshalDistribution(d.count, d.sum, d.min, d.max, d.Mean(), d.sketch, d.reportQuantiles(), d.Quantile)
+}
+
 // UnmarshalJSON reads what MarshalJSON wrote.
 func (d *Distribution) UnmarshalJSON(b []byte) error {
-	var v distributionJSON[time.Duration]
-	if err := json.Unmarshal(b, &v); err != nil {
-		return err
-	}
-	s, err := decodeSketch(v.Sketch)
+	v, s, qs, err := unmarshalDistribution[time.Duration](b)
 	if err != nil {
 		return err
 	}
-	*d = Distribution{sketch: s, count: v.Count, sum: v.Sum, min: v.Min, max: v.Max}
-	for _, q := range v.Quantiles {
-		d.quantiles = append(d.quantiles, q.Quantile)
-	}
+	*d = Distribution{sketch: s, count: v.Count, sum: v.Sum, min: v.Min, max: v.Max, quantiles: qs}
 	return nil
 }
 
@@ -246,26 +236,15 @@ func (d *Distribution) UnmarshalJSON(b []byte) error {
 // values, their value at the quantiles the Run was configured with, and the
 // whole distribution in "Sketch".
 func (d *ValueDistribution) MarshalJSON() ([]byte, error) {
-	v := distributionJSON[float64]{Count: d.count, Sum: d.sum, Min: d.min, Max: d.max, Mean: d.Mean(), Sketch: encodeSketch(d.sketch)}
-	for _, q := range d.reportQuantiles() {
-		v.Quantiles = append(v.Quantiles, quantileJSON[float64]{q, d.Quantile(q)})
-	}
-	return json.Marshal(v)
+	return marshalDistribution(d.count, d.sum, d.min, d.max, d.Mean(), d.sketch, d.reportQuantiles(), d.Quantile)
 }
 
 // UnmarshalJSON reads what MarshalJSON wrote.
 func (d *ValueDistribution) UnmarshalJSON(b []byte) error {
-	var v distributionJSON[float64]
-	if err := json.Unmarshal(b, &v); err != nil {
-		return err
-	}
-	s, err := decodeSketch(v.Sketch)
+	v, s, qs, err := unmarshalDistribution[float64](b)
 	if err != nil {
 		return err
 	}
-	*d = ValueDistribution{sketch: s, count: v.Count, sum: v.Sum, min: v.Min, max: v.Max}
-	for _, q := range v.Quantiles {
-		d.quantiles = append(d.quantiles, q.Quantile)
-	}
+	*d = ValueDistribution{sketch: s, count: v.Count, sum: v.Sum, min: v.Min, max: v.Max, quantiles: qs}
 	return nil
 }

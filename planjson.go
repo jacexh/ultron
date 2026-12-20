@@ -86,9 +86,12 @@ func decodeStage(b []byte) (Stage, error) {
 	if err := strictUnmarshal(b, &v); err != nil {
 		return Stage{}, err
 	}
-	load, err := decodeLoad(v.Load)
+	load, err := decodeLoad(v.Load, strictUnmarshal)
 	if err != nil {
 		return Stage{}, err
+	}
+	if load == nil {
+		return Stage{}, errors.New("no Load Model")
 	}
 	ts, err := thresholdsOf(v.Thresholds)
 	if err != nil {
@@ -97,10 +100,12 @@ func decodeStage(b []byte) (Stage, error) {
 	return Stage{Load: load, Exit: ExitCondition{duration: v.Exit.Duration, attacks: v.Exit.Attacks}, Thresholds: ts}, nil
 }
 
-// decodeLoad reads a Load Model, refusing fields the model does not have.
-func decodeLoad(b []byte) (LoadModel, error) {
+// decodeLoad reads a Load Model as its MarshalJSON writes it, "Model"
+// naming it, with unmarshal: strictUnmarshal refuses fields the model does
+// not have. Null or nothing is no Load Model.
+func decodeLoad(b []byte, unmarshal func([]byte, any) error) (LoadModel, error) {
 	if len(b) == 0 || string(b) == "null" {
-		return nil, errors.New("no Load Model")
+		return nil, nil
 	}
 	var kind struct{ Model string }
 	if err := json.Unmarshal(b, &kind); err != nil {
@@ -112,14 +117,14 @@ func decodeLoad(b []byte) (LoadModel, error) {
 			Model string
 			ClosedModel
 		}
-		err := strictUnmarshal(b, &m)
+		err := unmarshal(b, &m)
 		return m.ClosedModel, err
 	case modelOpen:
 		var m struct {
 			Model string
 			OpenModel
 		}
-		err := strictUnmarshal(b, &m)
+		err := unmarshal(b, &m)
 		return m.OpenModel, err
 	}
 	return nil, fmt.Errorf("unknown Load Model %q: want %q or %q", kind.Model, modelClosed, modelOpen)

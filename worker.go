@@ -435,7 +435,7 @@ type closedScheduler struct {
 
 func (s *closedScheduler) start(share *stageShare) {
 	if s.share != nil && s.share.stage == share.stage {
-		s.stopTimer() // a Rebalance: the segments stay open
+		stopTimer(&s.ramp) // a Rebalance: the segments stay open
 	} else {
 		s.closeStage()
 	}
@@ -454,7 +454,7 @@ func (s *closedScheduler) end() {
 // advance brings the level and the segment to where the share's curve is now
 // and arms the timer for the next change.
 func (s *closedScheduler) advance() {
-	s.stopTimer()
+	stopTimer(&s.ramp)
 	sh := s.share
 	t := time.Since(s.began)
 	phase := PhaseSteady
@@ -477,25 +477,13 @@ func (s *closedScheduler) advance() {
 // the current segment before the next report, which is when closed segments
 // are checked for Attacks in progress.
 func (s *closedScheduler) closeStage() {
-	s.stopTimer()
+	stopTimer(&s.ramp)
 	if s.share != nil {
 		s.w.close(s.share.segments()...)
 	}
 }
 
-func (s *closedScheduler) timer() <-chan time.Time {
-	if s.ramp == nil {
-		return nil
-	}
-	return s.ramp.C
-}
-
-func (s *closedScheduler) stopTimer() {
-	if s.ramp != nil {
-		s.ramp.Stop()
-		s.ramp = nil
-	}
-}
+func (s *closedScheduler) timer() <-chan time.Time { return timerC(s.ramp) }
 
 // openScheduler starts the Attacks of an Open Model Stage share on an
 // absolute schedule: Attack n is planned at the moment the share's rate curve
@@ -512,13 +500,13 @@ type openScheduler struct {
 	began      time.Time // when the Stage started, on this Worker's clock
 	next       int64     // the next Attack to plan
 	rampClosed bool
-	t          *time.Timer
+	wake       *time.Timer // for the next Attack planned, or the end of the Ramp
 }
 
 func (s *openScheduler) start(share *stageShare) {
 	rebalance := s.share != nil && s.share.stage == share.stage
 	if rebalance {
-		s.stopTimer() // the segments stay open
+		stopTimer(&s.wake) // the segments stay open
 	} else {
 		s.closeStage()
 	}
@@ -537,7 +525,7 @@ func (s *openScheduler) end() {
 }
 
 func (s *openScheduler) closeStage() {
-	s.stopTimer()
+	stopTimer(&s.wake)
 	if s.share != nil {
 		s.w.close(s.share.segments()...)
 	}
@@ -546,7 +534,7 @@ func (s *openScheduler) closeStage() {
 // advance starts or Drops every Attack planned until now, then arms the
 // timer for the next one.
 func (s *openScheduler) advance() {
-	s.stopTimer()
+	stopTimer(&s.wake)
 	if s.w.beforeDispatch != nil {
 		s.w.beforeDispatch()
 	}
@@ -588,23 +576,11 @@ func (s *openScheduler) advance() {
 		wake, ok = sh.ramp, true
 	}
 	if ok {
-		s.t = time.NewTimer(wake - now)
+		s.wake = time.NewTimer(wake - now)
 	}
 }
 
-func (s *openScheduler) timer() <-chan time.Time {
-	if s.t == nil {
-		return nil
-	}
-	return s.t.C
-}
-
-func (s *openScheduler) stopTimer() {
-	if s.t != nil {
-		s.t.Stop()
-		s.t = nil
-	}
-}
+func (s *openScheduler) timer() <-chan time.Time { return timerC(s.wake) }
 
 // openJob is one Open Model Attack handed to a Virtual User.
 type openJob struct {
