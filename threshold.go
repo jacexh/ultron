@@ -260,8 +260,9 @@ const (
 	// did not pass.
 	VerdictFailed Verdict = "failed"
 	// VerdictUndecided means the Threshold could not be judged: the
-	// segment is not final (yet), or the Stage ended before its Ramp did and
-	// has no Steady segment. For a Run, that it is in progress.
+	// segment is not final (yet), the Stage ended before its Ramp did and
+	// has no Steady segment, or the Run was aborted during the Stage. For a
+	// Run, that it is in progress.
 	VerdictUndecided Verdict = "undecided"
 )
 
@@ -380,12 +381,13 @@ func ExitCode(report *Report, err error) int {
 }
 
 // judgeStage judges the Thresholds of Stage i on its final Steady segment.
+// They stay undecided when the Stage ended during its Ramp, which leaves it
+// without a Steady segment, or was interrupted by an abort.
 func (r *runState) judgeStage(i int, now time.Time) {
 	st := r.stages[i]
 	ts := r.plan.thresholdsOf(i)
 	seg := r.segmentReport(i, PhaseSteady, now)
-	if seg == nil || (!st.end.IsZero() && st.end.Before(st.start.Add(rampOf(st.stage.Load)))) {
-		// The Stage ended during its Ramp: there is no Steady segment.
+	if seg == nil || st.interrupted || (!st.end.IsZero() && st.end.Before(st.start.Add(rampOf(st.stage.Load)))) {
 		st.verdicts = undecided(ts)
 		return
 	}

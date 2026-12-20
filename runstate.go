@@ -62,6 +62,9 @@ type stageState struct {
 	attacks  uint64 // completed Attacks started in the Stage
 	segments map[Phase]*segmentState
 	verdicts []ThresholdResult // nil until the Steady segment is final
+	// interrupted marks the Stage that was running when the Run was
+	// aborted: its Thresholds are not judged on its partial data.
+	interrupted bool
 	// participants are the Workers online that were given a share of the
 	// Stage: the ones its segments wait for.
 	participants map[int]bool
@@ -136,7 +139,7 @@ func (r *runState) startStage(i int, now time.Time) *stageShare {
 // abort ends the running Stage and the Run now; no other Stage starts.
 func (r *runState) abort(now time.Time) {
 	if st := r.runningStage(); st != nil {
-		st.end = now
+		st.end, st.interrupted = now, true
 	}
 	r.current = len(r.stages)
 	r.end = now

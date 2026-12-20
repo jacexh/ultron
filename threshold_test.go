@@ -265,7 +265,8 @@ func TestAStageEndingDuringItsRampLeavesItsThresholdsUndecidedAndTheRunFails(t *
 func TestAnAbortedRunFailsAndJudgesOnlyTheSegmentsFinalizedBeforeTheAbort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Stage 0 ends at 2s and is judged; the user stops the Run at 3.5s,
-		// during Stage 1; Stage 2 never starts.
+		// during Stage 1, which is not judged on its partial data; Stage 2
+		// never starts.
 		plan := planOf(
 			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(2 * time.Second)},
 			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(time.Minute)},
@@ -274,6 +275,7 @@ func TestAnAbortedRunFailsAndJudgesOnlyTheSegmentsFinalizedBeforeTheAbort(t *tes
 		plan.Threshold(ultron.ForAll().FailureRatio().AtMost(0))
 		report := abortAfter(t, 3500*time.Millisecond, plan, mixOf(newAttacker("a", sleeping(100*time.Millisecond))))
 		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictPassed})
+		assertVerdicts(t, report, 1, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
 		assertVerdicts(t, report, 2, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
 		if report.Verdict != ultron.VerdictFailed {
 			t.Errorf("Verdict = %q, want failed", report.Verdict)
@@ -333,6 +335,10 @@ func TestAThresholdSetToAbortOnFailAbortsTheRunAfterTheGracePeriodOfTheSteadySeg
 		if !report.Stages[1].StartTime.IsZero() {
 			t.Errorf("Stage 1 started at %v, want never", report.Stages[1].StartTime)
 		}
+		// Stage 0 was interrupted: none of its Thresholds is judged on its
+		// partial data, the one that aborted the Run included.
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{
+			"all p99 <= 1s": ultron.VerdictUndecided, "all failure ratio <= 0.1": ultron.VerdictUndecided})
 		if report.Verdict != ultron.VerdictFailed {
 			t.Errorf("Verdict = %q, want failed", report.Verdict)
 		}
@@ -435,7 +441,8 @@ func TestBuiltInOutputsShowTheVerdicts(t *testing.T) {
 			t.Errorf("summary header %q, want the verdict and %q", summary[0], report.EndDetail)
 		}
 		stage0 := strings.Join(section(t, strings.Join(summary, "\n"), "Stage 0", "Stage 1"), "\n")
-		for _, want := range []string{"passed", "all p99 <= 1s", "FAILED", "checkout failure ratio <= 0.1"} {
+		// Stage 0 was interrupted by the abort: its Thresholds are undecided.
+		for _, want := range []string{"undecided  all p99 <= 1s", "undecided  checkout failure ratio <= 0.1"} {
 			if !strings.Contains(stage0, want) {
 				t.Errorf("stage 0 summary has no %q:\n%s", want, stage0)
 			}

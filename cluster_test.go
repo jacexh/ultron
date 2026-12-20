@@ -426,7 +426,9 @@ func TestARunIsAbortedWhenFewerWorkersThanTheMinimumRemain(t *testing.T) {
 		cluster := ultron.NewCluster()
 		stop0, _ := startWorker(t, cluster, mix, "w0")
 		startWorker(t, cluster, mix, "w1")
-		result := runAsync(t, closedPlan(4, time.Minute), cluster.Controller(), ultron.WithExpectedWorkers(2), ultron.WithMinWorkers(2))
+		plan := closedPlan(4, time.Minute)
+		plan.Threshold(ultron.ForAll().FailureRatio().AtMost(0))
+		result := runAsync(t, plan, cluster.Controller(), ultron.WithExpectedWorkers(2), ultron.WithMinWorkers(2))
 		time.Sleep(5 * time.Second)
 		stop0()
 		left := time.Now()
@@ -444,6 +446,7 @@ func TestARunIsAbortedWhenFewerWorkersThanTheMinimumRemain(t *testing.T) {
 		if report.Attackers[0].Attacks == 0 {
 			t.Error("no Attacks counted, want those reported before the abort")
 		}
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
 		if code := ultron.ExitCode(report, err); code != 2 {
 			t.Errorf("ExitCode = %d, want 2", code)
 		}
