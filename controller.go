@@ -240,9 +240,14 @@ func timerC(t *time.Timer) <-chan time.Time {
 
 // shutdown ends the Run in progress, if any, and lets every Worker go.
 func (c *controller) shutdown() {
-	if c.run != nil {
-		c.run.err = errors.New("ultron: the Controller stopped")
-		c.end(time.Now())
+	if r := c.run; r != nil {
+		now := time.Now()
+		r.err = errors.New("ultron: the Controller stopped")
+		r.aborted = nil
+		c.mu.Lock()
+		c.state.abort(now)
+		c.mu.Unlock()
+		c.end(now)
 	}
 	if q := c.waiting; q != nil {
 		q.wait.Stop()
@@ -699,10 +704,6 @@ func (c *controller) end(now time.Time) {
 		c.sessions[i].push(controllerMessage{runEnd: &runEnd{run: r.id}})
 	}
 	c.outputs.runEnd(rep, c.cfg.outputTimeout)
-	c.outputs.cancel()
-	if rep.EndReason == EndAborted && r.err == nil && r.req.ctx.Err() != nil {
-		r.err = context.Cause(r.req.ctx)
-	}
 	r.req.respond(rep, r.err)
 }
 

@@ -176,7 +176,10 @@ func WithStepLimit(n int) Option {
 // WithFinalizeTimeout sets how long the Attacks of a segment may go on once
 // no new Attack can start in it (its Stage or Ramp ended): when the time is
 // up, the ctx of those still in progress is cancelled, and they count as
-// cancelled. The default is 30 seconds. Non-positive values are ignored.
+// cancelled. The Controller waits that long plus one report period for
+// every Worker to report the segment finished; then it finalizes the
+// segment without the Workers still missing (SegmentReport.MissingWorkers).
+// The default is 30 seconds. Non-positive values are ignored.
 func WithFinalizeTimeout(d time.Duration) Option {
 	return func(c *config) {
 		if d > 0 {
