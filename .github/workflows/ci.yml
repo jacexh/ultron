@@ -30,3 +30,23 @@ jobs:
           files: coverage.txt
           flags: unittest
           fail_ci_if_error: false
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Lint, type-check and test
+        run: make web-check
+      - name: The committed build is up to date
+        run: |
+          make web
+          git status --porcelain internal/webui/dist
+          test -z "$(git status --porcelain internal/webui/dist)"
