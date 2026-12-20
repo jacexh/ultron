@@ -1,9 +1,14 @@
 package ultron_test
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/jacexh/ultron/v3"
 )
 
 func TestRunClosedStageReportsEveryCompletedAttack(t *testing.T) {
@@ -32,5 +37,103 @@ func TestRunClosedStageReportsEveryCompletedAttack(t *testing.T) {
 			}
 		}
 		assertNear(t, "p50", st.Quantile(0.5), 300*time.Millisecond, 0.01)
+	})
+}
+
+func TestFailedAttacksCountTowardsThroughputAndFailureRatio(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Every other Attack fails; each takes 100ms. One Virtual User over
+		// 10.05s completes 101 Attacks (the 101st is in flight at the end):
+		// odd calls 1, 3, ..., 101 succeed, even calls fail.
+		var calls int
+		mix := mixOf(newAttacker("flaky", func(context.Context) error {
+			calls++
+			time.Sleep(100 * time.Millisecond)
+			if calls%2 == 0 {
+				return errors.New("boom")
+			}
+			return nil
+		}))
+		report := runLocal(t, closedPlan(1, 10*time.Second+50*time.Millisecond), mix)
+
+		row := attackerRow(t, report, "flaky")
+		if row.Attacks != 101 || row.Failures != 50 {
+			t.Errorf("Attacks, Failures = %d, %d, want 101, 50", row.Attacks, row.Failures)
+		}
+		assertNear(t, "FailureRatio", row.FailureRatio, 50.0/101, 1e-9)
+		assertNear(t, "Throughput", row.Throughput, 101/10.05, 1e-9)
+		if got := row.ServiceTime.Count(); got != 51 {
+			t.Errorf("ServiceTime.Count() = %d, want 51 (successful Attacks only)", got)
+		}
+	})
+}
+
+func TestServiceTimeDistributionQuantiles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// One Virtual User; the n-th Attack takes n ms. The Stage ends while
+		// the 100th Attack is in flight (it ends at 5050ms), so exactly the
+		// durations 1ms..100ms are recorded.
+		var calls time.Duration
+		mix := mixOf(newAttacker("ramp", func(context.Context) error {
+			calls++
+			time.Sleep(calls * time.Millisecond)
+			return nil
+		}))
+		report := runLocal(t, closedPlan(1, 5049*time.Millisecond), mix)
+
+		st := attackerRow(t, report, "ramp").ServiceTime
+		if st.Count() != 100 || st.Min() != time.Millisecond || st.Max() != 100*time.Millisecond {
+			t.Fatalf("Count, Min, Max = %d, %v, %v, want 100, 1ms, 100ms", st.Count(), st.Min(), st.Max())
+		}
+		if st.Mean() != 50500*time.Microsecond {
+			t.Errorf("Mean = %v, want 50.5ms", st.Mean())
+		}
+		// Quantile q of 1..100ms is the value at rank q·(n-1) of the sorted
+		// values, within 1% relative error.
+		for q, want := range map[float64]time.Duration{
+			0:     1 * time.Millisecond,
+			0.5:   50 * time.Millisecond,
+			0.9:   90 * time.Millisecond,
+			0.95:  95 * time.Millisecond,
+			0.99:  99 * time.Millisecond,
+			0.999: 99 * time.Millisecond,
+			1:     100 * time.Millisecond,
+		} {
+			assertNear(t, fmt.Sprintf("Quantile(%v)", q), st.Quantile(q), want, 0.01)
+		}
+	})
+}
+
+func TestSubMicrosecondServiceTimeCountsAsZero(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("fast", sleeping(500*time.Nanosecond)))
+		report := runLocal(t, closedPlan(1, time.Millisecond), mix)
+
+		st := attackerRow(t, report, "fast").ServiceTime
+		if got := st.Quantile(0.5); got != 0 {
+			t.Errorf("p50 = %v, want 0", got)
+		}
+		if st.Min() != 500*time.Nanosecond {
+			t.Errorf("Min = %v, want the exact 500ns", st.Min())
+		}
+	})
+}
+
+func TestMixPicksAttackersByWeight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := ultron.NewMix()
+		mix.Add(newAttacker("browse", sleeping(100*time.Millisecond)), 3)
+		mix.Add(newAttacker("buy", sleeping(100*time.Millisecond)), 1)
+		report := runLocal(t, closedPlan(4, 10*time.Second+50*time.Millisecond), mix)
+
+		browse := attackerRow(t, report, "browse").Attacks
+		buy := attackerRow(t, report, "buy").Attacks
+		if browse+buy != 404 {
+			t.Fatalf("total Attacks = %d, want 404", browse+buy)
+		}
+		assertNear(t, "share of buy", float64(buy)/float64(browse+buy), 0.25, 0.02)
+		if names := []string{report.Attackers[0].Name, report.Attackers[1].Name}; names[0] != "browse" || names[1] != "buy" {
+			t.Errorf("rows = %v, want Mix order [browse buy]", names)
+		}
 	})
 }
