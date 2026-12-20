@@ -3,6 +3,7 @@ package ultron_test
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/jacexh/ultron/v3"
@@ -89,4 +90,42 @@ func ExampleExitCode() {
 		return ultron.ExitCode(report, err) // os.Exit it in main
 	}
 	_ = run
+}
+
+var products []string // loaded in main, before the Run
+
+// Shared data where any row will do: the Virtual Users of a Worker take the
+// rows in turn. Workers do not coordinate, so two Workers may use the same
+// row at the same time.
+func Example_sharedData() {
+	var next atomic.Uint64
+	fire := func(ctx context.Context) error {
+		product := products[next.Add(1)%uint64(len(products))]
+		_ = product // search for it
+		return nil
+	}
+	_ = fire
+}
+
+type signUpState struct{ seq int }
+
+// Values used only once, such as sign-ups: build them from the indexes and
+// a counter in the Virtual User's state. The Worker index is never reused
+// while the Controller runs, even by a Worker that reconnects; runID keeps
+// them unique across Runs.
+func Example_uniqueData() {
+	runID := time.Now().Format("20060102150405")
+	fire := func(ctx context.Context) error {
+		st, err := ultron.State(ctx, func(context.Context) (*signUpState, error) { return &signUpState{}, nil })
+		if err != nil {
+			return err
+		}
+		w, _ := ultron.WorkerIndex(ctx)
+		vu, _ := ultron.VirtualUserIndex(ctx)
+		email := fmt.Sprintf("%s-w%d-vu%d-%d@example.com", runID, w, vu, st.seq)
+		st.seq++
+		_ = email // sign up with it
+		return nil
+	}
+	_ = fire
 }
