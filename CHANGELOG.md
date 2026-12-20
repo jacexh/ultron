@@ -1,6 +1,6 @@
 # ChangeLog
 
-## v3.0.0 (unreleased)
+## v3.0.0
 
 A new major version, not compatible with v2: see
 [Migrating from v2](docs/migrating-from-v2.md) and [the v3 spec](docs/spec/v3.md).
