@@ -9,8 +9,9 @@ import (
 
 // Plan is a complete load test made of ordered Stages.
 type Plan struct {
-	name   string
-	stages []Stage
+	name          string
+	stages        []Stage
+	attackTimeout time.Duration
 }
 
 // Stage is one part of a Plan, defined by a Load Model and an Exit Condition.
@@ -149,6 +150,19 @@ func (p *Plan) AddStages(stages ...Stage) {
 	p.stages = append(p.stages, stages...)
 }
 
+// SetAttackTimeout bounds every Attack of the Plan to d: the ctx handed to
+// Fire carries the deadline, and an Attack that fails after the deadline
+// passed is a Failure of category "timeout". Fire that ignores ctx is not
+// stopped. Zero, the default, means no timeout.
+func (p *Plan) SetAttackTimeout(d time.Duration) {
+	p.attackTimeout = d
+}
+
+// AttackTimeout returns the timeout of every Attack, or 0 if there is none.
+func (p *Plan) AttackTimeout() time.Duration {
+	return p.attackTimeout
+}
+
 // Stages returns the Stages of the Plan in order.
 func (p *Plan) Stages() []Stage {
 	return append([]Stage(nil), p.stages...)
@@ -161,6 +175,9 @@ func (p *Plan) validate() error {
 	}
 	if len(p.stages) == 0 {
 		return fmt.Errorf("ultron: plan %q has no Stage", p.name)
+	}
+	if p.attackTimeout < 0 {
+		return fmt.Errorf("ultron: plan %q: the Attack timeout must not be negative, got %v", p.name, p.attackTimeout)
 	}
 	for i, s := range p.stages {
 		fail := func(format string, args ...any) error {

@@ -16,10 +16,14 @@ type config struct {
 	quantiles      []float64
 	outputs        []Output
 	outputTimeout  time.Duration
-	lateTolerance  time.Duration
-	abortTimeout   time.Duration
-	finalize       time.Duration
-	startLagLimit  time.Duration
+	labels         map[string]string
+
+	stepLimit, categoryLimit, metricLimit int
+	cleanupTimeout                        time.Duration
+	lateTolerance                         time.Duration
+	abortTimeout                          time.Duration
+	finalize                              time.Duration
+	startLagLimit                         time.Duration
 
 	// beforeDispatch, if set, is handed to the Worker (see
 	// worker.beforeDispatch).
@@ -31,6 +35,7 @@ type config struct {
 
 const (
 	defaultReportInterval  = time.Second
+	defaultCleanupTimeout  = 10 * time.Second
 	defaultLateTolerance   = time.Second
 	defaultAbortTimeout    = 10 * time.Second
 	defaultFinalizeTimeout = 30 * time.Second
@@ -106,6 +111,20 @@ func WithLateTolerance(d time.Duration) Option {
 	}
 }
 
+// WithLabels attaches labels to the Run. They appear in the Report and are
+// handed to every Output as they are. It can be given several times; later
+// values win.
+func WithLabels(labels map[string]string) Option {
+	return func(c *config) {
+		if c.labels == nil {
+			c.labels = make(map[string]string, len(labels))
+		}
+		for k, v := range labels {
+			c.labels[k] = v
+		}
+	}
+}
+
 // WithAbortTimeout sets how long an aborted Run waits for the Fire calls in
 // progress to return after their ctx was cancelled. Those that have not
 // returned by then are given up on with a warning. The default is ten
@@ -114,6 +133,17 @@ func WithAbortTimeout(d time.Duration) Option {
 	return func(c *config) {
 		if d > 0 {
 			c.abortTimeout = d
+		}
+	}
+}
+
+// WithStepLimit sets how many distinct Step names an Attacker may have; the
+// names beyond it are counted as "(other)", with one warning. The default
+// is 100. Non-positive values are ignored.
+func WithStepLimit(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.stepLimit = n
 		}
 	}
 }
@@ -130,6 +160,17 @@ func WithFinalizeTimeout(d time.Duration) Option {
 	}
 }
 
+// WithFailureCategoryLimit sets how many distinct Failure categories an
+// Attacker may have; the categories beyond it are counted as "(other)",
+// with one warning. The default is 50. Non-positive values are ignored.
+func WithFailureCategoryLimit(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.categoryLimit = n
+		}
+	}
+}
+
 // WithStartLagWarning sets the Start Lag above which a time point raises a
 // warning that the load generator may have become the bottleneck. The
 // default is 100 milliseconds. Non-positive values are ignored.
@@ -137,6 +178,28 @@ func WithStartLagWarning(d time.Duration) Option {
 	return func(c *config) {
 		if d > 0 {
 			c.startLagLimit = d
+		}
+	}
+}
+
+// WithMetricLimit sets how many distinct custom metric names (see Count and
+// Observe) an Attacker may have; the metrics beyond it are dropped, with one
+// warning. The default is 20. Non-positive values are ignored.
+func WithMetricLimit(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.metricLimit = n
+		}
+	}
+}
+
+// WithCleanupTimeout sets how long a Worker waits, all together, for the
+// states of its Virtual Users to close (see State) when it discards them.
+// The default is ten seconds. Non-positive values are ignored.
+func WithCleanupTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.cleanupTimeout = d
 		}
 	}
 }
@@ -159,6 +222,10 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 		abortTimeout:   defaultAbortTimeout,
 		finalize:       defaultFinalizeTimeout,
 		startLagLimit:  defaultStartLagLimit,
+		stepLimit:      defaultStepLimit,
+		categoryLimit:  defaultCategoryLimit,
+		metricLimit:    defaultMetricLimit,
+		cleanupTimeout: defaultCleanupTimeout,
 	}
 	for _, opt := range opts {
 		opt(&cfg)

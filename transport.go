@@ -42,6 +42,12 @@ type attackerWeight struct {
 type welcome struct {
 	index          int // the Worker's index, unique within the Controller
 	reportInterval time.Duration
+	// The most Step names, Failure categories and custom metric names per
+	// Attacker.
+	stepLimit, categoryLimit, metricLimit int
+	// cleanupTimeout bounds the wait for the states of discarded Virtual
+	// Users to close.
+	cleanupTimeout time.Duration
 	// lateTolerance is how late an Open Model Attack may start before it
 	// is Dropped instead.
 	lateTolerance time.Duration
@@ -69,6 +75,8 @@ type stageShare struct {
 	maxVUs           int
 	ramp             time.Duration
 	thinkTime        time.Duration
+	// attackTimeout, if positive, bounds each Attack.
+	attackTimeout time.Duration
 	// elapsed is how long ago the Stage started. A duration rather than a
 	// point in time, so the Worker does not depend on clocks agreeing.
 	elapsed time.Duration
@@ -106,7 +114,7 @@ type statsReport struct {
 	// startLag aggregates the Start Lag of the Open Model Attacks that
 	// started during the period.
 	startLag lagStats
-	// warnings are problems the Worker ran into.
+	// warnings the Worker raised since its previous report.
 	warnings []string
 }
 

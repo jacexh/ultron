@@ -41,6 +41,8 @@ type RunInfo struct {
 	Stages []Stage
 	// StartTime is when the load starts.
 	StartTime time.Time
+	// Labels are the labels of the Run (see WithLabels).
+	Labels map[string]string
 }
 
 // NopOutput is an Output that does nothing. Embed it in an Output to

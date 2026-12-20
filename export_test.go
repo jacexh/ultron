@@ -1,9 +1,5 @@
 package ultron
 
-// VirtualUserIndex exposes the index of the Virtual User running an Attack
-// to the tests, until the public accessor exists.
-var VirtualUserIndex = virtualUserIndex
-
 // WithSnapshot hands f the function that queries the Report of the Run in
 // progress, as the REST interface will.
 func WithSnapshot(f func(query func() *Report)) Option {

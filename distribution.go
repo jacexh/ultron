@@ -109,3 +109,89 @@ func (d *Distribution) Quantile(q float64) time.Duration {
 	}
 	return time.Duration(math.Round(micros * float64(time.Microsecond)))
 }
+
+// ValueDistribution is a distribution of the values of a custom metric (see
+// Observe). Quantiles are accurate to within 1% of the true value; the
+// count, minimum, maximum and mean are exact.
+//
+// The zero value is not usable; ValueDistributions come from a Report.
+type ValueDistribution struct {
+	sketch   *ddsketch.DDSketch
+	count    uint64
+	sum      float64
+	min, max float64
+}
+
+func newValueDistribution() *ValueDistribution {
+	return &ValueDistribution{sketch: ddsketch.NewDDSketchFromStoreProvider(durationMapping, store.DefaultProvider)}
+}
+
+// add records v; NaN and infinite values, and values beyond what the sketch
+// can hold, are ignored.
+func (d *ValueDistribution) add(v float64) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || d.sketch.Add(v) != nil {
+		return
+	}
+	if d.count == 0 || v < d.min {
+		d.min = v
+	}
+	if d.count == 0 || v > d.max {
+		d.max = v
+	}
+	d.count++
+	d.sum += v
+}
+
+func (d *ValueDistribution) merge(o *ValueDistribution) {
+	if o.count == 0 {
+		return
+	}
+	_ = d.sketch.MergeWith(o.sketch)
+	if d.count == 0 || o.min < d.min {
+		d.min = o.min
+	}
+	if d.count == 0 || o.max > d.max {
+		d.max = o.max
+	}
+	d.count += o.count
+	d.sum += o.sum
+}
+
+func (d *ValueDistribution) clone() *ValueDistribution {
+	c := *d
+	c.sketch = d.sketch.Copy()
+	return &c
+}
+
+// Count returns the number of recorded values.
+func (d *ValueDistribution) Count() uint64 { return d.count }
+
+// Sum returns the sum of the recorded values.
+func (d *ValueDistribution) Sum() float64 { return d.sum }
+
+// Min returns the smallest recorded value, or 0 if there is none.
+func (d *ValueDistribution) Min() float64 { return d.min }
+
+// Max returns the largest recorded value, or 0 if there is none.
+func (d *ValueDistribution) Max() float64 { return d.max }
+
+// Mean returns the average value, or 0 if there is none.
+func (d *ValueDistribution) Mean() float64 {
+	if d.count == 0 {
+		return 0
+	}
+	return d.sum / float64(d.count)
+}
+
+// Quantile returns the value at quantile q, where q is in [0, 1]. It returns
+// 0 if nothing was recorded.
+func (d *ValueDistribution) Quantile(q float64) float64 {
+	if d.count == 0 {
+		return 0
+	}
+	v, err := d.sketch.GetValueAtQuantile(min(max(q, 0), 1))
+	if err != nil {
+		return 0
+	}
+	return v
+}

@@ -14,17 +14,27 @@ type segmentKey struct {
 }
 
 // statKey is the key statistics are kept under: the segment the Attack
-// started in and the Attacker. Steps will extend it.
+// started in, the Attacker, and the Step; step is empty for the row of the
+// Attacks themselves.
 type statKey struct {
 	segment  segmentKey
 	attacker string
+	step     string
 }
 
-// attackStats aggregates the Results of the Attacks under one statKey.
+// attackStats aggregates the Results under one statKey: of Attacks when the
+// key has no Step, of the Step's executions otherwise. A Step uses attacks,
+// failures and the two distributions only.
 type attackStats struct {
 	attacks  uint64 // completed Attacks, successful or not
 	failures uint64
+	skipped  uint64        // Attacks that returned ErrSkip, counted nowhere else
 	service  *Distribution // Service Time of the successful Attacks
+	failed   *Distribution // Service Time of the Failures; nil until the first
+
+	categories map[string]uint64             // Failures by category
+	counters   map[string]int64              // custom metrics fed by Count
+	observed   map[string]*ValueDistribution // custom metrics fed by Observe
 	// response is the Response Time of the successful Attacks; nil unless
 	// an Attack of the Open Model was recorded.
 	response *Distribution
@@ -39,30 +49,73 @@ func newAttackStats() *attackStats {
 
 func (s *attackStats) record(d time.Duration, failed bool) {
 	s.attacks++
-	if failed {
-		s.failures++
+	if !failed {
+		s.service.add(d)
 		return
 	}
-	s.service.add(d)
+	s.failures++
+	if s.failed == nil {
+		s.failed = newDistribution()
+	}
+	s.failed.add(d)
 }
 
-// recordOpen records an Attack of the Open Model, which also has a Response
-// Time.
-func (s *attackStats) recordOpen(service, response time.Duration, failed bool) {
-	s.record(service, failed)
+func (s *attackStats) addCategory(name string, n uint64) {
+	if s.categories == nil {
+		s.categories = map[string]uint64{}
+	}
+	s.categories[name] += n
+}
+
+func (s *attackStats) addCount(name string, n int64) {
+	if s.counters == nil {
+		s.counters = map[string]int64{}
+	}
+	s.counters[name] += n
+}
+
+func (s *attackStats) observedOf(name string) *ValueDistribution {
+	if s.observed == nil {
+		s.observed = map[string]*ValueDistribution{}
+	}
+	d, ok := s.observed[name]
+	if !ok {
+		d = newValueDistribution()
+		s.observed[name] = d
+	}
+	return d
+}
+
+// addResponse records the Response Time of a successful Open Model
+// Attack.
+func (s *attackStats) addResponse(d time.Duration) {
 	if s.response == nil {
 		s.response = newDistribution()
 	}
-	if !failed {
-		s.response.add(response)
-	}
+	s.response.add(d)
 }
 
 func (s *attackStats) merge(o *attackStats) {
 	s.attacks += o.attacks
 	s.failures += o.failures
+	s.skipped += o.skipped
 	s.cancelled += o.cancelled
 	s.service.merge(o.service)
+	if o.failed != nil {
+		if s.failed == nil {
+			s.failed = newDistribution()
+		}
+		s.failed.merge(o.failed)
+	}
+	for name, n := range o.categories {
+		s.addCategory(name, n)
+	}
+	for name, n := range o.counters {
+		s.addCount(name, n)
+	}
+	for name, d := range o.observed {
+		s.observedOf(name).merge(d)
+	}
 	if o.response != nil {
 		if s.response == nil {
 			s.response = newDistribution()
@@ -111,6 +164,9 @@ func (s statsSet) merge(o statsSet) {
 type segment struct {
 	key       segmentKey
 	thinkTime time.Duration
+	// attackTimeout, if positive, bounds each Attack (see
+	// Plan.SetAttackTimeout).
+	attackTimeout time.Duration
 }
 
 // shardedStats is where Virtual Users record Results on a Worker. It has one
@@ -192,13 +248,30 @@ func (sh *statsShard) beginIn(seg segmentKey) {
 	sh.mu.Unlock()
 }
 
+// flushOpen adds the closed Open Model Attack to set under segment seg,
+// with its Response Time: the Start Lag plus the Service Time.
+func (sc *attackScope) flushOpen(set statsSet, seg segmentKey, lag time.Duration) {
+	sc.flush(set, seg)
+	if sc.skipped {
+		return
+	}
+	st := set.get(statKey{segment: seg, attacker: sc.attacker})
+	if st.response == nil {
+		st.response = newDistribution()
+	}
+	if !sc.failed {
+		st.addResponse(lag + sc.elapsed)
+	}
+}
+
 // finishOpen records the Result of an Open Model Attack that beginIn
-// started, and its Start Lag.
-func (sh *statsShard) finishOpen(k statKey, service, response, lag time.Duration, failed bool) {
+// started, together with what it recorded into its scope, its Response Time
+// and its Start Lag.
+func (sh *statsShard) finishOpen(seg segmentKey, sc *attackScope, lag time.Duration) {
 	sh.mu.Lock()
-	sh.set.get(k).recordOpen(service, response, failed)
+	sc.flushOpen(sh.set, seg, lag)
 	sh.lag.add(lag)
-	sh.inflightDone(k.segment)
+	sh.inflightDone(seg)
 	sh.mu.Unlock()
 }
 
@@ -211,11 +284,12 @@ func (sh *statsShard) cancel(k statKey) {
 	sh.mu.Unlock()
 }
 
-// finish records the Result of an Attack that begin started.
-func (sh *statsShard) finish(k statKey, d time.Duration, failed bool) {
+// finish records the Result of an Attack that begin started, together with
+// what the Attack recorded into its scope.
+func (sh *statsShard) finish(seg segmentKey, sc *attackScope) {
 	sh.mu.Lock()
-	sh.set.get(k).record(d, failed)
-	sh.inflightDone(k.segment)
+	sc.flush(sh.set, seg)
+	sh.inflightDone(seg)
 	sh.mu.Unlock()
 }
 
