@@ -15,13 +15,13 @@
 //     of time points can be one report period off.)
 //   - vu: Fire adds one to a counter of its own Virtual User.
 //   - shared: Fire adds one to a counter shared by all, as the v2 baseline
-//     did. Past a few million Attacks per second on several cores, that
+//     did. Past some twenty million Attacks per second on several cores, that
 //     counter is what limits the figure.
 //
 // With -raw, report counts like vu.
 //
-// It prints one line starting with RESULT. docs/perf/v3.md records the
-// numbers and how they were taken.
+// It prints one line starting with RESULT; matrix.sh runs the combinations
+// that docs/perf/v3.md records, with the numbers and how they were taken.
 package main
 
 import (
