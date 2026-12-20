@@ -19,6 +19,8 @@ the test Local.
 - Workers that leave or join while a Run is in progress: the load is
   rebalanced.
 
+![A Run in the Web UI](docs/images/web-run.png)
+
 Upgrading from v2? See [Migrating from v2](docs/migrating-from-v2.md). The
 design is in [the v3 spec](docs/spec/v3.md) (Chinese), and the vocabulary in
 [GLOSSARY.md](GLOSSARY.md).
@@ -126,7 +128,7 @@ Thresholds are Go values on the Plan (every Stage) or on one Stage
 (`Stage.Thresholds`). They are judged on the Steady segment of each Stage:
 
 ```go
-ultron.For("login").P99().AtMost(200 * time.Millisecond) // duration quantile
+ultron.For("login").P99().AtMost(200 * time.Millisecond) // Response Time quantile
 ultron.ForAll().FailureRatio().AtMost(0.01)
 ultron.ForAll().Throughput().AtLeast(1000)
 ultron.ForAll().DroppedRatio().AtMost(0.001)              // Open Model
@@ -135,7 +137,7 @@ ultron.Custom("at least 1000 checkouts", func(seg *ultron.SegmentReport) bool { 
 ultron.ForAll().FailureRatio().AtMost(0.05).AbortOnFail() // abort the Run as soon as it fails
 ```
 
-Duration quantiles look at Response Time under the Open Model and Service
+Quantile Thresholds look at Response Time under the Open Model and Service
 Time under the Closed Model, of the successful Attacks. `ultron.ExitCode`
 turns the outcome into 0 (passed), 1 (a Threshold failed) or 2 (aborted, too
 few Workers, timeout or other error).
@@ -205,6 +207,19 @@ the Workers it is told to expect (`WithExpectedWorkers`, or `expectedWorkers`
 in the submission); otherwise it starts with the Workers online, or is
 refused when they are fewer than `WithMinWorkers`.
 [`example/resident`](example/resident) is a complete program.
+
+The Web UI has two pages. **Run** is the Plan form while no Run is in
+progress, then the Run itself: the verdict so far, the load curve, the
+trends of the selected Stage against its Thresholds, and the figures per
+Attacker and Step; once the Run is over, the Report can be downloaded from
+it. **Workers** lists the Workers online and those that left the Run.
+
+| Planning a Run | Workers |
+|---|---|
+| ![The Plan form](docs/images/web-plan.png) | ![The Workers page](docs/images/web-workers.png) |
+
+Its source is in [`web/`](web); the build is committed and embedded, so
+building ultron needs no Node.
 
 ## Writing Attackers
 
@@ -338,6 +353,19 @@ The quantiles default to p50, p90, p95, p99 and p99.9
 (`ultron.WithReportInterval`); `ultron.WithLabels` attaches labels to the Run
 for every Output.
 
+## Performance
+
+Measured on one 16-thread machine with an Attacker that does nothing:
+
+| | v2 | v3 |
+|---|---|---|
+| 1 core | 3.92M Attacks/s | 7.09M Attacks/s |
+| 16 cores | 0.81M Attacks/s | 43.88M Attacks/s |
+
+With Attacks that take 100 ms, 80,000 Virtual Users on one node reach 795k
+Attacks per second. The method, the machine and every combination are in
+[docs/perf/v3.md](docs/perf/v3.md); `example/benchmark` reproduces them.
+
 ## Modules
 
 All modules are released together, under the same version as the core.
@@ -350,7 +378,9 @@ Module | Description
 `github.com/jacexh/ultron/attacker/mqtt/v3` | MQTT publishers and subscribers on [paho](https://github.com/eclipse/paho.mqtt.golang)
 `github.com/jacexh/ultron/handler/influxdbv1/v3` | An Output that writes the time series to InfluxDB 1.x
 
-v2 lives on the `v2` branch, as `github.com/jacexh/ultron/v2`.
+How the modules are versioned and tagged is in
+[docs/release.md](docs/release.md). v2 is no longer developed; its code is
+at the `v2.x` tags, the last being `v2.5.8`.
 
 ## Contributors
 <a href="https://github.com/jacexh/ultron/graphs/contributors">

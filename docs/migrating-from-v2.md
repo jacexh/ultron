@@ -13,15 +13,16 @@ in particular; the vocabulary is in [GLOSSARY.md](../GLOSSARY.md).
 
 | v2 | v3 |
 |---|---|
-| `github.com/wosai/ultron/v2`, `github.com/jacexh/ultron/v2` | `github.com/jacexh/ultron/v3` (package name still `ultron`) |
-| `github.com/jacexh/ultron/attacker/fastattacker/v2` | `github.com/jacexh/ultron/attacker/fastattacker/v3` |
-| `github.com/jacexh/ultron/attacker/jsonrpc/v2` | `github.com/jacexh/ultron/attacker/jsonrpc/v3` |
-| `github.com/jacexh/ultron/attacker/mqtt/v2` | `github.com/jacexh/ultron/attacker/mqtt/v3` |
-| `github.com/jacexh/ultron/handler/influxdbv1/v2` | `github.com/jacexh/ultron/handler/influxdbv1/v3`, rewritten as an Output |
+| `github.com/wosai/ultron/v2` | `github.com/jacexh/ultron/v3` (package name still `ultron`) |
+| `github.com/wosai/ultron/attacker/fastattacker/v2` | `github.com/jacexh/ultron/attacker/fastattacker/v3` |
+| `github.com/wosai/ultron/attacker/jsonrpc/v2` | `github.com/jacexh/ultron/attacker/jsonrpc/v3` |
+| `github.com/wosai/ultron/attacker/mqtt/v2` | `github.com/jacexh/ultron/attacker/mqtt/v3` |
+| `github.com/wosai/ultron/handler/influxdbv1/v2` | `github.com/jacexh/ultron/handler/influxdbv1/v3`, rewritten as an Output |
 | `cmd/ultron` (the stock master) | removed: write a `main` (see [`example/controller`](../example/controller)) |
 
 All v3 modules are released together, under the same version number. v2
-stays on the `v2` branch: frozen, serious fixes only.
+is no longer developed: its code stays at the `v2.x` tags, the last being
+`v2.5.8`.
 
 ## Before and after
 

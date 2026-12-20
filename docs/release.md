@@ -42,5 +42,5 @@ CI) checks that all sub-modules require the same core version.
    git push origin v3.1.0 attacker/fastattacker/v3.1.0 ...
    ```
 
-v2 lives on the `v2` branch and is released from there (see
-[the v3 spec, §10](spec/v3.md#10-从-v2-迁移)).
+v2 has no branch of its own: its code is at the `v2.x` tags, the last being
+`v2.5.8`.
