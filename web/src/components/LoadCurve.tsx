@@ -39,9 +39,15 @@ export function LoadCurve({ stages, selected, onSelect, now, preview, height = 1
     <div>
       <div aria-label={describe(stages)} className="relative" role="img" style={{ height }}>
         <svg aria-hidden className="absolute inset-0 h-full w-full overflow-visible" preserveAspectRatio="none" viewBox={`0 0 ${W} ${H}`}>
+          {stages.map((_, i) => {
+            // One shape per Stage, so that its Ramp and steady parts show no seam.
+            const ps = parts.filter((p) => p.stage === i)
+            if (!ps.length) return null
+            const top = ps.map((p, j) => `${j ? '' : `M${x(p.x0)},${H} L${x(p.x0)},${y(p.from)} `}L${x(p.x1)},${y(p.to)}`).join(' ')
+            return <path key={i} d={`${top} L${x(ps[ps.length - 1].x1)},${H} Z`} fill={fill(i)} />
+          })}
           {parts.map((p) => (
             <g key={`${p.stage}-${p.phase}`}>
-              <path d={`M${x(p.x0)},${H} L${x(p.x0)},${y(p.from)} L${x(p.x1)},${y(p.to)} L${x(p.x1)},${H} Z`} fill={fill(p.stage)} />
               <path
                 d={`M${x(p.x0)},${y(p.from)} L${x(p.x1)},${y(p.to)}`}
                 fill="none"

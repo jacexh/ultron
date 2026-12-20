@@ -95,7 +95,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
     return (
       <Page>
         <PageTitle title="Plan a run" />
-        {error && <Problem text={error} />}
+        {error && <Problem text={error} title="The plan defined in the program could not be loaded" />}
       </Page>
     )
   }
@@ -250,7 +250,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
         </Folded>
       </div>
 
-      {error && <Problem text={error} />}
+      {error && <Problem text={error} title="The run did not start" />}
 
       <div className="flex flex-wrap items-center justify-between gap-4 border-t border-separator pt-5">
         <Typography className="max-w-[70ch]" color="muted" type="body-sm">
@@ -265,12 +265,12 @@ export function PlanForm({ backend, online, onStarted }: Props) {
   )
 }
 
-function Problem({ text }: { text: string }) {
+function Problem({ title, text }: { title: string; text: string }) {
   return (
     <Alert status="danger">
       <Alert.Indicator />
       <Alert.Content>
-        <Alert.Title>The run did not start</Alert.Title>
+        <Alert.Title>{title}</Alert.Title>
         <Alert.Description>{text}</Alert.Description>
       </Alert.Content>
     </Alert>

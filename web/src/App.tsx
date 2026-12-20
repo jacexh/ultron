@@ -2,7 +2,7 @@ import { useCallback, useEffect, useReducer, useState } from 'react'
 import type { Backend } from './api/backend'
 import { emptyModel, reduce } from './api/store'
 import { AppBar, type PageId } from './components/AppBar'
-import { Page } from './components/Page'
+import { Page, PageTitle } from './components/Page'
 import { RunPage } from './pages/RunPage'
 import { WorkersPage } from './pages/WorkersPage'
 
@@ -27,12 +27,16 @@ function usePage(): [PageId, (p: PageId) => void] {
 export function App({ backend }: { backend: Backend }) {
   const [model, dispatch] = useReducer(reduce, emptyModel)
   const [connected, setConnected] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [page, setPage] = usePage()
 
   // The full state once, then what the server pushes.
   useEffect(() => {
     let live = true
-    backend.getRun().then((run) => live && dispatch({ type: 'fetched', run }), () => {})
+    backend.getRun().then(
+      (run) => live && dispatch({ type: 'fetched', run }),
+      (e: Error) => live && setLoadError(e.message),
+    )
     backend.getWorkers().then((workers) => live && dispatch({ type: 'fetchedWorkers', workers }), () => {})
     const stop = backend.subscribe((push) => dispatch({ type: 'push', push }), setConnected)
     return () => {
@@ -49,7 +53,7 @@ export function App({ backend }: { backend: Backend }) {
       ) : model.run ? (
         <RunPage backend={backend} dispatch={dispatch} goWorkers={() => setPage('workers')} model={model} />
       ) : (
-        <Page>{null}</Page>
+        <Page>{loadError && <PageTitle sub={loadError} title="The controller cannot be reached" tone="danger" />}</Page>
       )}
     </div>
   )
