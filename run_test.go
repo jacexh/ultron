@@ -137,3 +137,65 @@ func TestMixPicksAttackersByWeight(t *testing.T) {
 		}
 	})
 }
+
+func TestRunStopsWhenContextEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+		defer cancel()
+		mix := mixOf(newAttacker("slow", func(ctx context.Context) error {
+			select {
+			case <-time.After(time.Hour):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}))
+
+		start := time.Now()
+		_, err := ultron.Run(ctx, closedPlan(3, time.Minute), ultron.WithMix(mix))
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed != 2500*time.Millisecond {
+			t.Errorf("Run returned after %v, want 2.5s", elapsed)
+		}
+	})
+}
+
+func TestRunRejectsPlansItCannotCarryOut(t *testing.T) {
+	attacker := newAttacker("a", sleeping(time.Millisecond))
+	twoStages := closedPlan(1, time.Second)
+	twoStages.AddStages(twoStages.Stages()...)
+	duplicate := ultron.NewMix()
+	duplicate.Add(attacker, 1)
+	duplicate.Add(attacker, 1)
+	zeroWeight := ultron.NewMix()
+	zeroWeight.Add(attacker, 0)
+
+	for name, tc := range map[string]struct {
+		plan *ultron.Plan
+		mix  *ultron.Mix
+	}{
+		"nil plan":           {nil, mixOf(attacker)},
+		"no stage":           {ultron.NewPlan("empty"), mixOf(attacker)},
+		"no load model":      {planOf(ultron.Stage{Exit: ultron.ExitAfter(time.Second)}), mixOf(attacker)},
+		"zero concurrency":   {closedPlan(0, time.Second), mixOf(attacker)},
+		"no exit condition":  {planOf(ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}}), mixOf(attacker)},
+		"two stages":         {twoStages, mixOf(attacker)},
+		"no mix":             {closedPlan(1, time.Second), nil},
+		"empty mix":          {closedPlan(1, time.Second), ultron.NewMix()},
+		"duplicate attacker": {closedPlan(1, time.Second), duplicate},
+		"zero weight":        {closedPlan(1, time.Second), zeroWeight},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var opts []ultron.Option
+			if tc.mix != nil {
+				opts = append(opts, ultron.WithMix(tc.mix))
+			}
+			report, err := ultron.Run(t.Context(), tc.plan, opts...)
+			if err == nil || report != nil {
+				t.Errorf("Run = %v, %v; want a nil Report and an error", report, err)
+			}
+		})
+	}
+}

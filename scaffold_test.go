@@ -52,11 +52,16 @@ func mixOf(attackers ...ultron.Attacker) *ultron.Mix {
 
 // closedPlan is a Plan with one Closed Model Stage that exits after d.
 func closedPlan(concurrency int, d time.Duration) *ultron.Plan {
-	plan := ultron.NewPlan("test")
-	plan.AddStages(ultron.Stage{
+	return planOf(ultron.Stage{
 		Load: ultron.ClosedModel{Concurrency: concurrency},
 		Exit: ultron.ExitAfter(d),
 	})
+}
+
+// planOf is a Plan made of the given Stages.
+func planOf(stages ...ultron.Stage) *ultron.Plan {
+	plan := ultron.NewPlan("test")
+	plan.AddStages(stages...)
 	return plan
 }
 
