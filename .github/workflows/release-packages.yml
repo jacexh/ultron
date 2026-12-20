@@ -1,0 +1,51 @@
+name: Release Packages
+# Tags each sub-module that changed since its previous tag as
+# <directory>/<core tag>, at the core tag's commit (see docs/release.md). CI
+# calls it after auto-release; a core tag pushed by hand triggers it too, and
+# it can be run by hand for one sub-module.
+
+on:
+  push:
+    tags:
+      - 'v3.[0-9]+.[0-9]+'
+  workflow_call:
+    inputs:
+      root_tag:
+        required: true
+        type: string
+      package:
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      root_tag:
+        description: Core tag to publish sub-module tags for, for example v3.0.2
+        required: true
+        type: string
+      package:
+        description: Tag this sub-module alone, changed or not, for example attacker/mqtt
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release_packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+      - name: Tag the sub-modules
+        env:
+          ROOT_TAG: ${{ inputs.root_tag || github.ref_name }}
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/release.sh packages "$ROOT_TAG" --push $PACKAGE

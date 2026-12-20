@@ -14,11 +14,14 @@ test:
 vet:
 	go vet $(PACKAGES)
 
-# Every sub-module requires the same version of the core: they are released
-# together (see docs/release.md).
-.PHONY: versions
-versions:
-	@scripts/release.sh check
+# Fails when the go.mod or go.sum of a module is not tidy on its own. go.work
+# hides a missing requirement here and in the tests, but users build each
+# module without the workspace.
+.PHONY: tidy-check
+tidy-check:
+	@for dir in $(shell go list -m -f '{{.Dir}}'); do \
+		(cd $$dir && GOWORK=off go mod tidy -diff) || { echo "=== $$dir: run GOWORK=off go mod tidy"; exit 1; }; \
+	done
 
 .PHONY: benchmark
 benchmark:

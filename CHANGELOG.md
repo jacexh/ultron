@@ -4,7 +4,8 @@
 
 A new major version, not compatible with v2: see
 [Migrating from v2](docs/migrating-from-v2.md) and [the v3 spec](docs/spec/v3.md).
-Every module is released under the same version.
+Each sub-module has its own tags, numbered like the core release it changed
+in: see [Releasing](docs/release.md).
 
 ### Breaking changes
 

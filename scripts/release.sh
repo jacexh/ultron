@@ -1,31 +1,34 @@
 #!/usr/bin/env bash
-# Releases every module of the repository under one version number.
+# Releases the sub-modules of the repository. The core is tagged v3.x.y by
+# CI when a pull request is merged (see docs/release.md); a sub-module in
+# directory <dir> is then tagged <dir>/v3.x.y, if it changed since its
+# previous tag.
 #
-#   scripts/release.sh check           every sub-module requires the same core version
-#   scripts/release.sh bump v3.1.0     make every sub-module require core v3.1.0
-#   scripts/release.sh tags v3.1.0     list the tags of the release
-#   scripts/release.sh tags v3.1.0 --create
-#                                      create them (locally; push them yourself)
-#
-# The modules are those of go.work. The root module is tagged v3.x.y; a
-# sub-module in directory <dir> is tagged <dir>/v3.x.y. See docs/release.md.
+#   scripts/release.sh packages v3.1.0          list the sub-module tags that
+#                                               core tag v3.1.0 calls for
+#   scripts/release.sh packages v3.1.0 --push   create and push them
+#   scripts/release.sh packages v3.1.0 [--push] attacker/mqtt
+#                                               tag that sub-module alone,
+#                                               changed or not
+#   scripts/release.sh bump v3.1.0 [<dir>...]   make the sub-modules (all, or
+#                                               those given) require core v3.1.0
 set -euo pipefail
 
 core=github.com/jacexh/ultron/v3
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-# Directories of the sub-modules, relative to the root.
-# The workspace is named explicitly: with GOWORK=off in the environment, go
-# would list the root alone and a release would tag nothing else.
+# Directories of the released sub-modules, relative to the root: those of
+# go.work, the examples aside, which nobody imports. The workspace is named
+# explicitly: with GOWORK=off in the environment go would list the root alone.
 submodules() {
 	GOWORK="$root/go.work" go list -m -f '{{.Dir}}' | while read -r dir; do
-		[ "$dir" = "$root" ] || echo "${dir#"$root"/}"
+		[ "$dir" = "$root" ] || [ "$dir" = "$root/example" ] || echo "${dir#"$root"/}"
 	done
 }
 
-required() { # the core version the module in directory $1 requires
-	awk -v core="$core" '$1 == "require" { $1 = ""; sub(/^ /, "") } $1 == core { print $2; exit }' "$1/go.mod"
+required() { # the core version the go.mod file $1 requires
+	awk -v core="$core" '$1 == "require" { $1 = ""; sub(/^ /, "") } $1 == core { print $2; exit }' "$1"
 }
 
 check_version() {
@@ -35,65 +38,106 @@ check_version() {
 	}
 }
 
+# builds_released checks that sub-module $1, as it is at commit $2, builds
+# against the core it requires as that core was released: inside the
+# repository its replace directive builds it against the core next to it,
+# which may be newer than what a user of the sub-module gets.
+builds_released() {
+	local dir=$1 commit=$2 want tmp status=0
+	want=$(git show "$commit:$dir/go.mod" | required /dev/stdin)
+	if ! git rev-parse -q --verify "refs/tags/$want" >/dev/null; then
+		echo "$dir requires $core $want, which is not tagged" >&2
+		return 1
+	fi
+	tmp=$(mktemp -d)
+	git worktree add -q --detach "$tmp/core" "$want"
+	git worktree add -q --detach "$tmp/tree" "$commit"
+	(
+		cd "$tmp/tree/$dir"
+		go mod edit -replace="$core=$tmp/core"
+		GOWORK=off GOFLAGS=-mod=mod go build ./... && GOWORK=off GOFLAGS=-mod=mod go vet ./...
+	) || status=1
+	git worktree remove --force "$tmp/tree"
+	git worktree remove --force "$tmp/core"
+	rm -rf "$tmp"
+	if [ "$status" -ne 0 ]; then
+		echo "$dir does not build against $core $want, the version it requires:" \
+			"run scripts/release.sh bump <a released core version> $dir" >&2
+	fi
+	return "$status"
+}
+
 case "${1:-}" in
-check)
-	versions=$(for dir in $(submodules); do
-		echo "$(required "$dir") $dir"
-	done)
-	if [ -z "$versions" ]; then
-		echo "no sub-module found in go.work" >&2
-		exit 1
-	fi
-	echo "$versions"
-	if [ "$(echo "$versions" | awk '{print $1}' | sort -u | wc -l)" -ne 1 ]; then
-		echo "the sub-modules require different versions of $core" >&2
-		exit 1
-	fi
-	;;
 bump)
 	check_version "${2:-}"
-	for dir in $(submodules); do
-		(cd "$dir" && go mod edit -require="$core@$2")
+	version=$2
+	shift 2
+	if [ "$#" -eq 0 ]; then
+		set -- $(submodules)
+	fi
+	for dir in "$@"; do
+		(cd "$dir" && go mod edit -require="$core@$version")
+		echo "$dir requires $core $version"
 	done
-	"$0" check
 	;;
-tags)
+packages)
 	check_version "${2:-}"
-	tags=("$2")
-	for dir in $(submodules); do
-		tags+=("$dir/$2")
+	tag=$2
+	shift 2
+	push=false only=
+	for arg in "$@"; do
+		case "$arg" in
+		--push) push=true ;;
+		*) only=${arg%/} ;;
+		esac
 	done
-	if [ "${3:-}" = "--create" ]; then
-		"$0" check >/dev/null
-		for dir in $(submodules); do
-			if [ "$(required "$dir")" != "$2" ]; then
-				echo "$dir requires $core $(required "$dir"), not $2: run scripts/release.sh bump $2 first" >&2
-				exit 1
-			fi
-		done
-		# Nothing is tagged unless everything can be: a release with some
-		# of its tags is worse than none.
-		if [ -n "$(git status --porcelain)" ]; then
-			echo "the working tree has changes: commit them first, the tags go on HEAD" >&2
-			exit 1
+	if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+		echo "core tag $tag does not exist" >&2
+		exit 1
+	fi
+	commit=$(git rev-list -n 1 "$tag")
+	if [ -n "$only" ] && ! submodules | grep -qx "$only"; then
+		echo "$only is not a released sub-module; they are:" $(submodules) >&2
+		exit 2
+	fi
+
+	new=() failed=()
+	for dir in $(submodules); do
+		[ -z "$only" ] || [ "$dir" = "$only" ] || continue
+		if git rev-parse -q --verify "refs/tags/$dir/$tag" >/dev/null; then
+			echo "$dir/$tag exists already" >&2
+			continue
 		fi
-		for tag in "${tags[@]}"; do
-			if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-				echo "tag $tag exists already" >&2
-				exit 1
-			fi
-		done
-		for tag in "${tags[@]}"; do
-			git tag -a "$tag" -m "$tag"
-		done
-		echo "created: ${tags[*]}"
-		echo "push them with: git push origin ${tags[*]}"
-	else
-		printf '%s\n' "${tags[@]}"
+		previous=$(git tag --list "$dir/v3.*" --sort=-v:refname --merged "$commit" | head -n 1)
+		if [ -z "$only" ] && [ -n "$previous" ] && git diff --quiet "$previous" "$commit" -- "$dir"; then
+			echo "$dir: no change since $previous" >&2
+			continue
+		fi
+		if ! builds_released "$dir" "$commit"; then
+			failed+=("$dir")
+			continue
+		fi
+		new+=("$dir/$tag")
+	done
+
+	# The sub-modules that can be released are, whatever happened to the
+	# others: each is a module of its own.
+	if [ "${#new[@]}" -gt 0 ]; then
+		printf '%s\n' "${new[@]}"
+		if $push; then
+			for t in "${new[@]}"; do
+				git tag -a "$t" -m "$t" "$commit"
+			done
+			git push --atomic origin "${new[@]}"
+		fi
+	fi
+	if [ "${#failed[@]}" -gt 0 ]; then
+		echo "not tagged: ${failed[*]}" >&2
+		exit 1
 	fi
 	;;
 *)
-	sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 	exit 2
 	;;
 esac
