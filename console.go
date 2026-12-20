@@ -55,7 +55,7 @@ func (o *ConsoleOutput) OnRunStart(_ context.Context, info RunInfo) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.info, o.lastPrint, o.totals = info, info.StartTime, map[string]*promCount{}
-	_, err := fmt.Fprintf(o.w, "Run %q started: %d Stages%s\n", info.Plan, len(info.Stages), labelsText(info.Labels))
+	_, err := fmt.Fprintf(o.w, "Run %q started: %d Stage(s)%s\n", info.Plan, len(info.Stages), labelsText(info.Labels))
 	return err
 }
 
@@ -81,6 +81,9 @@ func (o *ConsoleOutput) OnTimePoint(_ context.Context, p TimePoint) error {
 	fmt.Fprintf(&b, "[%v] Stage %d", p.Time.Sub(o.info.StartTime).Round(time.Second), p.Stage)
 	if p.Stage < len(o.info.Stages) {
 		fmt.Fprintf(&b, " · %s", loadText(o.info.Stages[p.Stage].Load))
+	}
+	if p.StartLag.Max > 0 {
+		fmt.Fprintf(&b, " · Start Lag max %s, mean %s", durationText(p.StartLag.Max), durationText(p.StartLag.Mean))
 	}
 	fmt.Fprintf(&b, " · Workers online: %d\n", p.Workers)
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
@@ -160,6 +163,9 @@ func writeTotal(b *strings.Builder, indent string, t TotalReport) {
 	if t.Skipped > 0 {
 		fmt.Fprintf(b, ", %d skipped", t.Skipped)
 	}
+	if t.Cancelled > 0 {
+		fmt.Fprintf(b, ", %d cancelled", t.Cancelled)
+	}
 	b.WriteString("\n")
 }
 
@@ -194,10 +200,20 @@ func writeSegment(b *strings.Builder, stageStart time.Time, seg *SegmentReport) 
 	fmt.Fprintf(b, "  %s (%s%s)\n", name, span, state)
 	writeTotal(b, "    ", seg.Total)
 
+	// Under the Open Model the Attackers' main durations are the Response
+	// Time; Steps only have a Service Time.
+	primary := func(a AttackerReport) *Distribution { return a.ServiceTime }
+	for _, a := range seg.Attackers {
+		if a.ResponseTime != nil {
+			primary = func(a AttackerReport) *Distribution { return a.ResponseTime }
+			b.WriteString("    Durations: Response Time for Attackers, Service Time for Steps\n")
+			break
+		}
+	}
 	var quantiles []float64
 	for _, a := range seg.Attackers {
-		if a.ServiceTime != nil {
-			quantiles = a.ServiceTime.reportQuantiles()
+		if d := primary(a); d != nil {
+			quantiles = d.reportQuantiles()
 			break
 		}
 	}
@@ -222,7 +238,7 @@ func writeSegment(b *strings.Builder, stageStart time.Time, seg *SegmentReport) 
 		return append(out, durationText(d.Max()))
 	}
 	for _, a := range seg.Attackers {
-		tabRow(tw, append([]string{"    " + a.Name, u64(a.Attacks), u64(a.Failures), percent(a.FailureRatio), rate(a.Throughput)}, durations(a.ServiceTime)...)...)
+		tabRow(tw, append([]string{"    " + a.Name, u64(a.Attacks), u64(a.Failures), percent(a.FailureRatio), rate(a.Throughput)}, durations(primary(a))...)...)
 		for _, s := range a.Steps {
 			tabRow(tw, append([]string{"      " + s.Name, u64(s.Count), u64(s.Failures), "-", "-"}, durations(s.ServiceTime)...)...)
 		}
@@ -250,9 +266,14 @@ func writeSegment(b *strings.Builder, stageStart time.Time, seg *SegmentReport) 
 		if a.Skipped > 0 {
 			fmt.Fprintf(b, "    %s skipped: %d\n", a.Name, a.Skipped)
 		}
+		if a.Cancelled > 0 {
+			fmt.Fprintf(b, "    %s cancelled: %d\n", a.Name, a.Cancelled)
+		}
 	}
-	// The Open Model's Dropped Attacks of the segment go here once the
-	// Report carries them.
+	if d := seg.Dropped; d != nil {
+		fmt.Fprintf(b, "    Dropped: %d of %d planned (%s); no Virtual User free: %d, too late: %d\n",
+			d.Total, d.Planned, percent(d.Ratio), d.NoVirtualUser, d.Late)
+	}
 }
 
 func tabRow(tw *tabwriter.Writer, cells ...string) {
@@ -268,6 +289,15 @@ func loadText(m LoadModel) string {
 		}
 		if m.ThinkTime > 0 {
 			s += fmt.Sprintf(", Think Time %v", m.ThinkTime)
+		}
+		return s
+	case OpenModel:
+		s := "Open Model, Arrival Rate " + strconv.FormatFloat(m.ArrivalRate, 'g', -1, 64) + "/s"
+		if m.Ramp > 0 {
+			s += fmt.Sprintf(", Ramp %v", m.Ramp)
+		}
+		if m.MaxVirtualUsers > 0 {
+			s += fmt.Sprintf(", at most %d Virtual Users", m.MaxVirtualUsers)
 		}
 		return s
 	}

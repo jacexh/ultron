@@ -116,7 +116,10 @@ func (e *ExitCondition) UnmarshalJSON(b []byte) error {
 }
 
 // The name of each Load Model in JSON.
-const modelClosed = "closed"
+const (
+	modelClosed = "closed"
+	modelOpen   = "open"
+)
 
 // MarshalJSON gives the fields of the model and "Model": "closed".
 func (m ClosedModel) MarshalJSON() ([]byte, error) {
@@ -125,6 +128,15 @@ func (m ClosedModel) MarshalJSON() ([]byte, error) {
 		Model string
 		plain
 	}{modelClosed, plain(m)})
+}
+
+// MarshalJSON gives the fields of the model and "Model": "open".
+func (m OpenModel) MarshalJSON() ([]byte, error) {
+	type plain OpenModel
+	return json.Marshal(struct {
+		Model string
+		plain
+	}{modelOpen, plain(m)})
 }
 
 // decodeLoadModel reads a Load Model that its MarshalJSON wrote.
@@ -140,6 +152,11 @@ func decodeLoadModel(b []byte) (LoadModel, error) {
 	case modelClosed:
 		var m ClosedModel
 		type plain ClosedModel
+		err := json.Unmarshal(b, (*plain)(&m))
+		return m, err
+	case modelOpen:
+		var m OpenModel
+		type plain OpenModel
 		err := json.Unmarshal(b, (*plain)(&m))
 		return m, err
 	}

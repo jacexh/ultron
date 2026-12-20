@@ -419,7 +419,7 @@ func rowOf(name string, st *attackStats, steps map[string]*attackStats, seconds 
 // setQuantiles tells every distribution of the row which quantiles the Run
 // was configured with.
 func (row *AttackerReport) setQuantiles(qs []float64) {
-	for _, d := range []*Distribution{row.ServiceTime, row.FailureServiceTime} {
+	for _, d := range []*Distribution{row.ServiceTime, row.FailureServiceTime, row.ResponseTime} {
 		if d != nil {
 			d.quantiles = qs
 		}

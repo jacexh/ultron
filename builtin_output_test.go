@@ -468,3 +468,70 @@ func TestConsoleOutputPrintsTheStatusPeriodicallyAndASummaryByStage(t *testing.T
 		}
 	})
 }
+
+func TestBuiltInOutputsShowTheOpenModelDroppedAndResponseTime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	synctest.Test(t, func(t *testing.T) {
+		// 1 Attack per second, at most 2 busy Virtual Users, each Attack
+		// 2.5s: some planned Attacks find none free and are Dropped.
+		mix := mixOf(newAttacker("slow", sleeping(2500*time.Millisecond)))
+		load := ultron.OpenModel{ArrivalRate: 1, MaxVirtualUsers: 2}
+		plan := planOf(ultron.Stage{Load: load, Exit: ultron.ExitAfter(9900 * time.Millisecond)})
+		var console bytes.Buffer
+		prom := ultron.NewPrometheusOutput()
+		report := runLocal(t, plan, mix,
+			ultron.WithOutput(ultron.NewJSONFileOutput(path)),
+			ultron.WithOutput(ultron.NewConsoleOutput(&console)),
+			ultron.WithOutput(prom))
+		seg := report.Stages[0].Steady
+		if seg.Dropped == nil || seg.Dropped.NoVirtualUser == 0 {
+			t.Fatalf("Dropped = %+v, want some", seg.Dropped)
+		}
+
+		// JSON: the Load Model, Dropped and the Response Time come back.
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"Model": "open"`) {
+			t.Errorf("no open Load Model in the JSON")
+		}
+		got, err := ultron.DecodeReport(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotSeg := got.Stages[0].Steady
+		if got.Stages[0].Load != load || *gotSeg.Dropped != *seg.Dropped {
+			t.Errorf("decoded Load, Dropped = %+v, %+v; want %+v, %+v", got.Stages[0].Load, gotSeg.Dropped, load, seg.Dropped)
+		}
+		want := segmentRow(t, seg, "slow")
+		if rt := gotSeg.Attackers[0].ResponseTime; rt == nil || rt.Quantile(0.99) != want.ResponseTime.Quantile(0.99) {
+			t.Errorf("decoded Response Time = %v, want p99 %v", rt, want.ResponseTime.Quantile(0.99))
+		}
+
+		// Console: Dropped by reason, and the Response Time as the main
+		// duration.
+		steady := section(t, console.String(), "Steady", "")
+		if !slices.ContainsFunc(steady, func(l string) bool {
+			return strings.Contains(l, "Dropped: "+strconv.FormatUint(seg.Dropped.Total, 10)) &&
+				strings.Contains(l, "no Virtual User free: "+strconv.FormatUint(seg.Dropped.NoVirtualUser, 10))
+		}) {
+			t.Errorf("no Dropped line in:\n%s", strings.Join(steady, "\n"))
+		}
+		if !slices.ContainsFunc(steady, func(l string) bool { return strings.Contains(l, "Response Time") }) {
+			t.Errorf("the table does not say it shows the Response Time:\n%s", strings.Join(steady, "\n"))
+		}
+
+		// Prometheus: Dropped by Stage, and the target Arrival Rate.
+		samples := scrape(t, prom)
+		if got := one(t, samples, "ultron_dropped_total", map[string]string{"stage": "0"}); got != float64(seg.Dropped.Total) {
+			t.Errorf("dropped = %v, want %d", got, seg.Dropped.Total)
+		}
+		if got := one(t, samples, "ultron_target_arrival_rate", map[string]string{"stage": "0"}); got != 1 {
+			t.Errorf("target arrival rate = %v, want 1", got)
+		}
+		if len(find(samples, "ultron_target_concurrency", nil)) != 0 {
+			t.Error("target concurrency exposed under the Open Model")
+		}
+	})
+}

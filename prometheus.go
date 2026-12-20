@@ -25,7 +25,8 @@ import (
 //     Attacks and Failures by attacker and stage.
 //   - ultron_step_executions_total, ultron_step_failures_total: the same
 //     for Steps, by attacker, step and stage.
-//   - ultron_dropped_total: a counter of Dropped Attacks by stage.
+//   - ultron_dropped_total: a counter of Dropped Attacks by stage, counted
+//     when a segment is finalized.
 //   - ultron_attack_duration_seconds, ultron_step_duration_seconds: gauges
 //     with the quantiles of the most recent time point, one series per
 //     quantile, of the successful Attacks or Steps; NaN when none succeeded
@@ -34,6 +35,8 @@ import (
 //     time point, by attacker.
 //   - ultron_target_concurrency or ultron_target_arrival_rate: a gauge of
 //     the target level of the running Stage.
+//   - ultron_start_lag_max_seconds, ultron_start_lag_mean_seconds: gauges
+//     of the Start Lag in the most recent time point.
 //   - ultron_workers_online: a gauge of the Workers online.
 //
 // The stage label is the index of the Stage that was running when the time
@@ -114,6 +117,17 @@ func (o *PrometheusOutput) OnTimePoint(_ context.Context, p TimePoint) error {
 		o.dropped[p.Stage] = 0
 	}
 	o.last = &p
+	return nil
+}
+
+// OnEvent adds the Dropped Attacks of every segment finalized.
+func (o *PrometheusOutput) OnEvent(_ context.Context, e Event) error {
+	if e.Kind != EventSegmentFinalized || e.Segment == nil || e.Segment.Dropped == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.dropped[e.Segment.Stage] += e.Segment.Dropped.Total
 	return nil
 }
 
@@ -203,8 +217,15 @@ func (o *PrometheusOutput) write(b *bytes.Buffer) {
 		case ClosedModel:
 			family("ultron_target_concurrency", "gauge", "Target Concurrency of the running Stage.")
 			sample("ultron_target_concurrency", float64(m.Concurrency), stage)
+		case OpenModel:
+			family("ultron_target_arrival_rate", "gauge", "Target Arrival Rate of the running Stage, in Attacks per second.")
+			sample("ultron_target_arrival_rate", m.ArrivalRate, stage)
 		}
 	}
+	family("ultron_start_lag_max_seconds", "gauge", "Longest Start Lag of the Open Model Attacks in the most recent time point.")
+	sample("ultron_start_lag_max_seconds", p.StartLag.Max.Seconds())
+	family("ultron_start_lag_mean_seconds", "gauge", "Mean Start Lag of the Open Model Attacks in the most recent time point.")
+	sample("ultron_start_lag_mean_seconds", p.StartLag.Mean.Seconds())
 	family("ultron_workers_online", "gauge", "Workers online.")
 	sample("ultron_workers_online", float64(p.Workers))
 }
