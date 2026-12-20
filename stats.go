@@ -293,10 +293,11 @@ func (sh *statsShard) finish(seg segmentKey, sc *attackScope) {
 	sh.mu.Unlock()
 }
 
+// inflightDone ends an Attack of seg. The entry stays when it drops to zero:
+// a Worker has only a few segments, and deleting it would make the next
+// Attack insert it again.
 func (sh *statsShard) inflightDone(seg segmentKey) {
-	if sh.inflight[seg]--; sh.inflight[seg] == 0 {
-		delete(sh.inflight, seg)
-	}
+	sh.inflight[seg]--
 }
 
 // idle reports whether no Attack of seg is in progress. Combined with a drain
