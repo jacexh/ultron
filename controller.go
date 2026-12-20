@@ -40,7 +40,15 @@ func (c *controller) run(ctx context.Context, l listener) (*Report, error) {
 	if first.register == nil {
 		return nil, errors.New("ultron: the Worker did not register")
 	}
-	if err := conn.Send(ctx, controllerMessage{welcome: &welcome{index: localWorker, reportInterval: c.cfg.reportInterval}}); err != nil {
+	wel := &welcome{
+		index:          localWorker,
+		reportInterval: c.cfg.reportInterval,
+		stepLimit:      c.cfg.stepLimit,
+		categoryLimit:  c.cfg.categoryLimit,
+		metricLimit:    c.cfg.metricLimit,
+		cleanupTimeout: c.cfg.cleanupTimeout,
+	}
+	if err := conn.Send(ctx, controllerMessage{welcome: wel}); err != nil {
 		return nil, err
 	}
 
@@ -52,10 +60,10 @@ func (c *controller) run(ctx context.Context, l listener) (*Report, error) {
 	c.mu.Lock()
 	c.outputs = newOutputSet(ctx, c.cfg.outputs, c.warn)
 	defer c.outputs.cancel()
-	c.state = newRunState(c.plan, mix, c.cfg.quantiles, []int{localWorker}, now)
+	c.state = newRunState(c.plan, mix, c.cfg, []int{localWorker}, now)
 	c.state.onPoint = c.timePointLocked
 	c.state.onEvent = c.eventLocked
-	c.outputs.runStart(RunInfo{Plan: c.plan.name, Stages: c.plan.Stages(), StartTime: now})
+	c.outputs.runStart(RunInfo{Plan: c.plan.name, Stages: c.plan.Stages(), StartTime: now, Labels: c.state.labels()})
 	c.mu.Unlock()
 
 	ticker := time.NewTicker(c.cfg.reportInterval)
@@ -190,6 +198,11 @@ type runState struct {
 	mix       []string // Attacker names in Mix order
 	quantiles []float64
 	workers   []int // online Workers
+	runLabels map[string]string
+
+	// limits caps the names across Workers, each of which caps its own.
+	limits *limits
+	warned map[string]bool // warnings that are raised once per Run
 
 	start, end time.Time
 	endReason  EndReason
@@ -199,7 +212,7 @@ type runState struct {
 
 	series  []TimePoint
 	lastCut time.Time
-	period  statsSet // Results completed since lastCut, keyed by Attacker only
+	period  statsSet // Results completed since lastCut, keyed by Attacker and Step
 
 	// onPoint and onEvent are told about every time point cut and every
 	// event that happens.
@@ -217,14 +230,18 @@ type stageState struct {
 
 type segmentState struct {
 	key      segmentKey
-	stats    statsSet // keyed by Attacker only
+	stats    statsSet // keyed by Attacker and Step
 	seen     bool     // some data arrived
 	finished map[int]bool
 	final    bool
 }
 
-func newRunState(plan *Plan, mix []string, quantiles []float64, workers []int, now time.Time) *runState {
-	r := &runState{plan: plan, mix: mix, quantiles: quantiles, workers: workers, start: now, lastCut: now, current: -1, period: statsSet{}}
+func newRunState(plan *Plan, mix []string, cfg *config, workers []int, now time.Time) *runState {
+	r := &runState{
+		plan: plan, mix: mix, quantiles: cfg.quantiles, workers: workers, runLabels: cfg.labels,
+		warned: map[string]bool{}, start: now, lastCut: now, current: -1, period: statsSet{},
+	}
+	r.limits = newLimits(cfg.stepLimit, cfg.categoryLimit, cfg.metricLimit, r.warnOnce)
 	for i, s := range plan.stages {
 		st := &stageState{stage: s, segments: map[Phase]*segmentState{}}
 		for _, p := range []Phase{PhaseRamp, PhaseSteady} {
@@ -252,7 +269,49 @@ func (r *runState) startStage(i int, now time.Time) *stageShare {
 	st := r.stages[i]
 	st.start, st.from = now, from
 	closed := st.stage.Load.(ClosedModel)
-	return &stageShare{stage: i, from: from, to: closed.Concurrency, ramp: closed.Ramp, thinkTime: closed.ThinkTime}
+	return &stageShare{stage: i, from: from, to: closed.Concurrency, ramp: closed.Ramp, thinkTime: closed.ThinkTime, attackTimeout: r.plan.attackTimeout}
+}
+
+// labels returns a copy of the labels of the Run.
+func (r *runState) labels() map[string]string {
+	if r.runLabels == nil {
+		return nil
+	}
+	out := make(map[string]string, len(r.runLabels))
+	for k, v := range r.runLabels {
+		out[k] = v
+	}
+	return out
+}
+
+// warnOnce records a warning unless the same one was recorded before.
+func (r *runState) warnOnce(msg string) {
+	if r.warned[msg] {
+		return
+	}
+	r.warned[msg] = true
+	r.onEvent(Event{Kind: EventWarning, Time: time.Now(), Message: msg}, false)
+}
+
+// limitNames applies the Run's limits to the Failure categories and custom
+// metrics of an Attacker's statistics.
+func (r *runState) limitNames(attacker string, st *attackStats) {
+	for cat, n := range st.categories {
+		if !r.limits.categories.admit(attacker, cat) {
+			delete(st.categories, cat)
+			st.categories[OtherName] += n
+		}
+	}
+	for name := range st.counters {
+		if !r.limits.metrics.admit(attacker, name) {
+			delete(st.counters, name)
+		}
+	}
+	for name := range st.observed {
+		if !r.limits.metrics.admit(attacker, name) {
+			delete(st.observed, name)
+		}
+	}
 }
 
 func (r *runState) runningStage() *stageState {
@@ -264,6 +323,9 @@ func (r *runState) runningStage() *stageState {
 
 // ingest adds a statistics report of a Worker.
 func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
+	for _, msg := range rep.warnings {
+		r.warnOnce(msg)
+	}
 	for k, st := range rep.stats {
 		if k.segment.stage < 0 || k.segment.stage >= len(r.stages) {
 			continue
@@ -274,9 +336,16 @@ func (r *runState) ingest(worker int, rep *statsReport, now time.Time) {
 			continue
 		}
 		seg.seen = true
-		seg.stats.get(statKey{attacker: k.attacker}).merge(st)
-		stage.attacks += st.attacks
-		r.period.get(statKey{attacker: k.attacker}).merge(st)
+		key := statKey{attacker: k.attacker, step: k.step}
+		if key.step != "" && !r.limits.steps.admit(key.attacker, key.step) {
+			key.step = OtherName
+		}
+		r.limitNames(key.attacker, st)
+		seg.stats.get(key).merge(st)
+		if key.step == "" {
+			stage.attacks += st.attacks
+		}
+		r.period.get(key).merge(st)
 	}
 	for _, k := range rep.finished {
 		if k.stage < 0 || k.stage >= len(r.stages) {
@@ -332,14 +401,32 @@ func (r *runState) done() bool {
 func (r *runState) cutTimePoint(now time.Time) {
 	interval := now.Sub(r.lastCut)
 	p := TimePoint{Time: now, Interval: interval}
+	steps := stepsByAttacker(r.period)
 	for _, name := range r.mix {
 		st := r.period.get(statKey{attacker: name})
-		ap := AttackerPoint{Name: name, Attacks: st.attacks, Failures: st.failures, Max: st.service.Max()}
+		ap := AttackerPoint{Name: name, Attacks: st.attacks, Failures: st.failures, Skipped: st.skipped, Max: st.service.Max()}
 		if interval > 0 {
 			ap.Throughput = float64(st.attacks) / interval.Seconds()
 		}
-		for _, q := range r.quantiles {
-			ap.Quantiles = append(ap.Quantiles, QuantileValue{Quantile: q, Value: st.service.Quantile(q)})
+		ap.Quantiles = r.durationQuantiles(st.service)
+		for _, step := range sortedNames(steps[name]) {
+			s := steps[name][step]
+			ap.Steps = append(ap.Steps, StepPoint{Name: step, Count: s.attacks, Failures: s.failures, Quantiles: r.durationQuantiles(s.service), Max: s.service.Max()})
+		}
+		for _, metric := range sortedNames(st.counters) {
+			mp := MetricPoint{Name: metric, Kind: MetricCount, Total: st.counters[metric]}
+			if interval > 0 {
+				mp.Rate = float64(mp.Total) / interval.Seconds()
+			}
+			ap.Metrics = append(ap.Metrics, mp)
+		}
+		for _, metric := range sortedNames(st.observed) {
+			d := st.observed[metric]
+			mp := MetricPoint{Name: metric, Kind: MetricObserve, Count: d.Count(), Max: d.Max()}
+			for _, q := range r.quantiles {
+				mp.Quantiles = append(mp.Quantiles, ValueQuantile{Quantile: q, Value: d.Quantile(q)})
+			}
+			ap.Metrics = append(ap.Metrics, mp)
 		}
 		p.Attackers = append(p.Attackers, ap)
 	}
@@ -347,6 +434,14 @@ func (r *runState) cutTimePoint(now time.Time) {
 	r.lastCut = now
 	r.period = statsSet{}
 	r.onPoint(p)
+}
+
+func (r *runState) durationQuantiles(d *Distribution) []QuantileValue {
+	out := make([]QuantileValue, 0, len(r.quantiles))
+	for _, q := range r.quantiles {
+		out = append(out, QuantileValue{Quantile: q, Value: d.Quantile(q)})
+	}
+	return out
 }
 
 // finish records the end of the Run.
@@ -367,6 +462,7 @@ func (r *runState) finish(now time.Time, reason EndReason) {
 func (r *runState) report(now time.Time) *Report {
 	rep := &Report{
 		Plan:       r.plan.name,
+		Labels:     r.labels(),
 		StartTime:  r.start,
 		EndTime:    r.end,
 		EndReason:  r.endReason,
@@ -436,11 +532,29 @@ func (r *runState) segmentReport(stage int, phase Phase, now time.Time) *Segment
 }
 
 // rows builds one row per Attacker of the Mix from statistics keyed by
-// Attacker.
+// Attacker and Step.
 func (r *runState) rows(set statsSet, seconds float64) []AttackerReport {
+	steps := stepsByAttacker(set)
 	rows := make([]AttackerReport, 0, len(r.mix))
 	for _, name := range r.mix {
-		rows = append(rows, rowOf(name, set.get(statKey{attacker: name}), seconds))
+		rows = append(rows, rowOf(name, set.get(statKey{attacker: name}), steps[name], seconds))
 	}
 	return rows
+}
+
+// stepsByAttacker groups the Step statistics of set by Attacker and Step.
+func stepsByAttacker(set statsSet) map[string]map[string]*attackStats {
+	out := map[string]map[string]*attackStats{}
+	for k, st := range set {
+		if k.step == "" {
+			continue
+		}
+		m := out[k.attacker]
+		if m == nil {
+			m = map[string]*attackStats{}
+			out[k.attacker] = m
+		}
+		m[k.step] = st
+	}
+	return out
 }

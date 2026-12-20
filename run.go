@@ -16,12 +16,19 @@ type config struct {
 	quantiles      []float64
 	outputs        []Output
 	outputTimeout  time.Duration
+	labels         map[string]string
+
+	stepLimit, categoryLimit, metricLimit int
+	cleanupTimeout                        time.Duration
 
 	// onController, if set, is handed the Controller before the Run starts.
 	onController func(*controller)
 }
 
-const defaultReportInterval = time.Second
+const (
+	defaultReportInterval = time.Second
+	defaultCleanupTimeout = 10 * time.Second
+)
 
 // defaultQuantiles are the quantiles a time point carries unless
 // WithQuantiles says otherwise: p50, p90, p95, p99 and p99.9.
@@ -78,6 +85,64 @@ func WithOutputTimeout(d time.Duration) Option {
 	}
 }
 
+// WithLabels attaches labels to the Run. They appear in the Report and are
+// handed to every Output as they are. It can be given several times; later
+// values win.
+func WithLabels(labels map[string]string) Option {
+	return func(c *config) {
+		if c.labels == nil {
+			c.labels = make(map[string]string, len(labels))
+		}
+		for k, v := range labels {
+			c.labels[k] = v
+		}
+	}
+}
+
+// WithStepLimit sets how many distinct Step names an Attacker may have; the
+// names beyond it are counted as "(other)", with one warning. The default
+// is 100. Non-positive values are ignored.
+func WithStepLimit(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.stepLimit = n
+		}
+	}
+}
+
+// WithFailureCategoryLimit sets how many distinct Failure categories an
+// Attacker may have; the categories beyond it are counted as "(other)",
+// with one warning. The default is 50. Non-positive values are ignored.
+func WithFailureCategoryLimit(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.categoryLimit = n
+		}
+	}
+}
+
+// WithMetricLimit sets how many distinct custom metric names (see Count and
+// Observe) an Attacker may have; the metrics beyond it are dropped, with one
+// warning. The default is 20. Non-positive values are ignored.
+func WithMetricLimit(n int) Option {
+	return func(c *config) {
+		if n > 0 {
+			c.metricLimit = n
+		}
+	}
+}
+
+// WithCleanupTimeout sets how long a Worker waits, all together, for the
+// states of its Virtual Users to close (see State) when it discards them.
+// The default is ten seconds. Non-positive values are ignored.
+func WithCleanupTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d > 0 {
+			c.cleanupTimeout = d
+		}
+	}
+}
+
 // Run executes plan once and blocks until it ends, then returns the Report.
 // A Plan that cannot be carried out is rejected before any load starts. If
 // ctx ends first, Run aborts the Attacks in progress and returns what was
@@ -86,7 +151,15 @@ func WithOutputTimeout(d time.Duration) Option {
 // Run never exits the process and reads no command line, environment or
 // configuration file; everything is configured through opts.
 func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
-	cfg := config{reportInterval: defaultReportInterval, quantiles: defaultQuantiles, outputTimeout: defaultOutputTimeout}
+	cfg := config{
+		reportInterval: defaultReportInterval,
+		quantiles:      defaultQuantiles,
+		outputTimeout:  defaultOutputTimeout,
+		stepLimit:      defaultStepLimit,
+		categoryLimit:  defaultCategoryLimit,
+		metricLimit:    defaultMetricLimit,
+		cleanupTimeout: defaultCleanupTimeout,
+	}
 	for _, opt := range opts {
 		opt(&cfg)
 	}

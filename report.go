@@ -1,6 +1,10 @@
 package ultron
 
-import "time"
+import (
+	"cmp"
+	"slices"
+	"time"
+)
 
 // Report is the aggregated result of a Run. A Report taken while the Run is
 // in progress has the same structure as the final one; its open segments
@@ -8,6 +12,8 @@ import "time"
 type Report struct {
 	// Plan is the name of the Plan that ran.
 	Plan string
+	// Labels are the labels of the Run (see WithLabels).
+	Labels map[string]string
 	// StartTime is when the load started.
 	StartTime time.Time
 	// EndTime is when the last Stage's Exit Condition was met, or when the
@@ -125,6 +131,9 @@ type TotalReport struct {
 	// Throughput is completed Attacks per second over the time span of the
 	// row's scope, successful or not.
 	Throughput float64
+	// Skipped is the number of Attacks that returned ErrSkip; they count
+	// nowhere else.
+	Skipped uint64
 }
 
 // AttackerReport is the row of one Attacker.
@@ -139,9 +148,77 @@ type AttackerReport struct {
 	// Throughput is completed Attacks per second over the time span of the
 	// row's scope, successful or not.
 	Throughput float64
+	// Skipped is the number of Attacks that returned ErrSkip; they count
+	// nowhere else.
+	Skipped uint64
 	// ServiceTime is the distribution of the Service Time of the
-	// successful Attacks.
+	// successful Attacks: the main figures of the row.
 	ServiceTime *Distribution
+	// FailureServiceTime is the distribution of the Service Time of the
+	// Failures; nil if there was none. Merge it with ServiceTime for the
+	// distribution of all Attacks.
+	FailureServiceTime *Distribution
+	// FailureCategories counts the Failures by category, most frequent
+	// first.
+	FailureCategories []FailureCategory
+	// Steps has one row per Step name of the Attacker, by name, with
+	// "(other)" last.
+	Steps []StepReport
+	// Metrics has one entry per custom metric of the Attacker, by name.
+	Metrics []MetricReport
+}
+
+// StepReport is the row of one Step under its Attacker. Steps have no
+// Throughput or Failure Ratio: those are about Attacks only.
+type StepReport struct {
+	Name string
+	// Count is how many times the Step completed.
+	Count uint64
+	// Failures is how many times its function returned an error.
+	Failures uint64
+	// ServiceTime is the distribution of the successful executions.
+	ServiceTime *Distribution
+	// FailureServiceTime is the distribution of the failed executions; nil
+	// if there was none.
+	FailureServiceTime *Distribution
+}
+
+// FailureCategory is the number of Failures in one category.
+type FailureCategory struct {
+	Name  string
+	Count uint64
+}
+
+// MetricKind tells the two kinds of custom metrics apart.
+type MetricKind int
+
+const (
+	// MetricCount is a counter fed by Count.
+	MetricCount MetricKind = iota + 1
+	// MetricObserve is a distribution fed by Observe.
+	MetricObserve
+)
+
+func (k MetricKind) String() string {
+	switch k {
+	case MetricCount:
+		return "count"
+	case MetricObserve:
+		return "observe"
+	}
+	return "unknown"
+}
+
+// MetricReport is one custom metric of an Attacker.
+type MetricReport struct {
+	Name string
+	Kind MetricKind
+	// Total is the sum of a counter.
+	Total int64
+	// Rate is Total per second over the time span of the row's scope.
+	Rate float64
+	// Values is the distribution of an observed metric; nil for a counter.
+	Values *ValueDistribution
 }
 
 // TimePoint holds the figures of one report period: the Results that
@@ -168,6 +245,43 @@ type AttackerPoint struct {
 	Quantiles []QuantileValue
 	// Max is the longest Service Time of the successful Attacks.
 	Max time.Duration
+	// Skipped is the number of Attacks that returned ErrSkip.
+	Skipped uint64
+	// Steps has one row per Step name that completed during the period.
+	Steps []StepPoint
+	// Metrics has one entry per custom metric recorded during the period.
+	Metrics []MetricPoint
+}
+
+// StepPoint is the row of one Step in a TimePoint.
+type StepPoint struct {
+	Name     string
+	Count    uint64
+	Failures uint64
+	// Quantiles of the Service Time of the successful executions.
+	Quantiles []QuantileValue
+	// Max is the longest Service Time of the successful executions.
+	Max time.Duration
+}
+
+// MetricPoint is one custom metric in a TimePoint.
+type MetricPoint struct {
+	Name string
+	Kind MetricKind
+	// Total and Rate are the sum of a counter over the period and that sum
+	// per second.
+	Total int64
+	Rate  float64
+	// Count, Quantiles and Max describe the values of an observed metric.
+	Count     uint64
+	Quantiles []ValueQuantile
+	Max       float64
+}
+
+// ValueQuantile is the value of one quantile of a custom metric.
+type ValueQuantile struct {
+	Quantile float64
+	Value    float64
 }
 
 // Quantile returns the value of quantile q if the point carries it.
@@ -187,14 +301,18 @@ type QuantileValue struct {
 	Value    time.Duration
 }
 
-// rowOf turns aggregated statistics into an Attacker row over a span of
-// seconds.
-func rowOf(name string, st *attackStats, seconds float64) AttackerReport {
+// rowOf turns the statistics of an Attacker and of its Steps into its row
+// over a span of seconds.
+func rowOf(name string, st *attackStats, steps map[string]*attackStats, seconds float64) AttackerReport {
 	row := AttackerReport{
 		Name:        name,
 		Attacks:     st.attacks,
 		Failures:    st.failures,
+		Skipped:     st.skipped,
 		ServiceTime: st.service.clone(),
+	}
+	if st.failed != nil {
+		row.FailureServiceTime = st.failed.clone()
 	}
 	if st.attacks > 0 {
 		row.FailureRatio = float64(st.failures) / float64(st.attacks)
@@ -202,7 +320,52 @@ func rowOf(name string, st *attackStats, seconds float64) AttackerReport {
 	if seconds > 0 {
 		row.Throughput = float64(st.attacks) / seconds
 	}
+	for cat, n := range st.categories {
+		row.FailureCategories = append(row.FailureCategories, FailureCategory{Name: cat, Count: n})
+	}
+	slices.SortFunc(row.FailureCategories, func(a, b FailureCategory) int {
+		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Name, b.Name))
+	})
+	for _, step := range sortedNames(steps) {
+		s := steps[step]
+		sr := StepReport{Name: step, Count: s.attacks, Failures: s.failures, ServiceTime: s.service.clone()}
+		if s.failed != nil {
+			sr.FailureServiceTime = s.failed.clone()
+		}
+		row.Steps = append(row.Steps, sr)
+	}
+	for metric, n := range st.counters {
+		m := MetricReport{Name: metric, Kind: MetricCount, Total: n}
+		if seconds > 0 {
+			m.Rate = float64(n) / seconds
+		}
+		row.Metrics = append(row.Metrics, m)
+	}
+	for metric, d := range st.observed {
+		row.Metrics = append(row.Metrics, MetricReport{Name: metric, Kind: MetricObserve, Values: d.clone()})
+	}
+	slices.SortFunc(row.Metrics, func(a, b MetricReport) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Kind, b.Kind))
+	})
 	return row
+}
+
+// sortedNames returns the keys of m by name, with OtherName last.
+func sortedNames[V any](m map[string]V) []string {
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		if (a == OtherName) != (b == OtherName) {
+			if a == OtherName {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(a, b)
+	})
+	return names
 }
 
 // totalOf adds up Attacker rows.
@@ -211,6 +374,7 @@ func totalOf(rows []AttackerReport, seconds float64) TotalReport {
 	for _, r := range rows {
 		t.Attacks += r.Attacks
 		t.Failures += r.Failures
+		t.Skipped += r.Skipped
 	}
 	if t.Attacks > 0 {
 		t.FailureRatio = float64(t.Failures) / float64(t.Attacks)

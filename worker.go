@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"reflect"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -19,10 +22,35 @@ type worker struct {
 	stats *shardedStats
 	// current is the segment new Attacks start in; nil when no Stage runs.
 	current atomic.Pointer[segment]
+
+	// Set from the Controller's welcome, before any Virtual User runs.
+	index          int
+	limits         *limits
+	cleanupTimeout time.Duration
+
+	panics panicLog
+
+	mu       sync.Mutex
+	warnings []string // to send with the next report
 }
 
 func newWorker(mix *Mix) *worker {
 	return &worker{mix: mix, seq: mix.sequence(), stats: newShardedStats()}
+}
+
+// warn queues a warning for the Controller.
+func (w *worker) warn(msg string) {
+	w.mu.Lock()
+	w.warnings = append(w.warnings, msg)
+	w.mu.Unlock()
+}
+
+func (w *worker) takeWarnings() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.warnings
+	w.warnings = nil
+	return out
 }
 
 // run serves one connection to a Controller until the Controller closes it
@@ -44,6 +72,10 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 	if first.welcome == nil {
 		return errors.New("ultron: the Controller did not welcome the Worker")
 	}
+	wel := first.welcome
+	w.index = wel.index
+	w.limits = newLimits(wel.stepLimit, wel.categoryLimit, wel.metricLimit, w.warn)
+	w.cleanupTimeout = wel.cleanupTimeout
 
 	var recvErr error
 	msgs := receive(ctx, c, &recvErr)
@@ -51,7 +83,8 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 	defer ticker.Stop()
 
 	vus := newVUPool(ctx, w)
-	defer vus.abort()
+	// However the Worker ends, its Virtual Users are discarded.
+	defer vus.discard(w.cleanupTimeout)
 	sched := &closedScheduler{w: w, vus: vus}
 	defer sched.stopTimer()
 
@@ -61,7 +94,7 @@ func (w *worker) run(ctx context.Context, c workerConn) error {
 		// the drain holds their last Results.
 		finished := sched.takeFinished()
 		seq++
-		return c.Send(ctx, workerMessage{stats: &statsReport{seq: seq, stats: w.stats.drain(), finished: finished}})
+		return c.Send(ctx, workerMessage{stats: &statsReport{seq: seq, stats: w.stats.drain(), finished: finished, warnings: w.takeWarnings()}})
 	}
 
 	var stopped <-chan struct{} // closed once the Virtual Users stopped
@@ -146,7 +179,7 @@ func (s *closedScheduler) advance() {
 		phase = PhaseRamp
 	}
 	if cur := s.w.current.Load(); cur == nil || cur.key.stage != sh.stage || cur.key.phase != phase {
-		s.w.current.Store(&segment{key: segmentKey{stage: sh.stage, phase: phase}, thinkTime: sh.thinkTime})
+		s.w.current.Store(&segment{key: segmentKey{stage: sh.stage, phase: phase}, thinkTime: sh.thinkTime, attackTimeout: sh.attackTimeout})
 		if phase == PhaseSteady && sh.ramp > 0 {
 			s.closing = append(s.closing, segmentKey{stage: sh.stage, phase: PhaseRamp})
 		}
@@ -223,12 +256,15 @@ func (p *vuPool) scale(n int) {
 	for ; p.active < n; p.active++ {
 		if p.active == len(p.vus) {
 			i := len(p.vus)
-			p.vus = append(p.vus, &virtualUser{
-				index:  i,
-				cursor: newMixCursor(p.w.seq, i),
-				shard:  p.w.stats.shard(i),
-				wake:   make(chan struct{}, 1),
-			})
+			vu := &virtualUser{
+				index:       i,
+				workerIndex: p.w.index,
+				cursor:      newMixCursor(p.w.seq, i),
+				shard:       p.w.stats.shard(i),
+				wake:        make(chan struct{}, 1),
+			}
+			vu.scope.limits = p.w.limits
+			p.vus = append(p.vus, vu)
 		}
 		p.vus[p.active].activate(p)
 	}
@@ -258,14 +294,57 @@ func (p *vuPool) abort() {
 	p.running.Wait()
 }
 
+// discard aborts the Virtual Users and closes their states (see State),
+// waiting for all Close calls together at most timeout. It is called when
+// the Run ends, when the Worker loses the Controller and when the Worker
+// shuts down. Nothing recorded while closing is counted: no Attack is open.
+func (p *vuPool) discard(timeout time.Duration) {
+	p.abort()
+	var closing sync.WaitGroup
+	for _, vu := range p.vus {
+		states := vu.takeStates()
+		if len(states) == 0 {
+			continue
+		}
+		closing.Go(func() {
+			for _, s := range states {
+				c, ok := s.(interface{ Close() error })
+				if !ok {
+					continue
+				}
+				if err := c.Close(); err != nil {
+					slog.Warn("ultron: closing the state of a Virtual User failed", "virtual_user", vu.index, "error", err)
+				}
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		closing.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		slog.Warn("ultron: gave up waiting for the states of Virtual Users to close", "timeout", timeout)
+	}
+}
+
 // virtualUser executes Attacks one after another and records their Results
 // into its shard. Its goroutine runs while it is active, plus the time it
 // takes to finish the Attack in progress when it is deactivated.
 type virtualUser struct {
-	index  int
-	cursor *mixCursor
-	shard  *statsShard
-	wake   chan struct{} // interrupts the Think Time when deactivated
+	index       int
+	workerIndex int
+	cursor      *mixCursor
+	shard       *statsShard
+	wake        chan struct{} // interrupts the Think Time when deactivated
+	scope       attackScope
+
+	stateMu sync.Mutex
+	states  map[reflect.Type]any // see State
 
 	mu      sync.Mutex
 	active  bool // wanted by the pool
@@ -280,7 +359,7 @@ func (vu *virtualUser) activate(p *vuPool) {
 		return // still finishing its last Attack: it just carries on
 	}
 	vu.running = true
-	ctx := context.WithValue(p.ctx, vuIndexKey{}, vu.index)
+	ctx := context.WithValue(p.ctx, vuKey{}, vu)
 	p.running.Go(func() { vu.run(ctx, p.w) })
 }
 
@@ -324,17 +403,14 @@ func (vu *virtualUser) run(ctx context.Context, w *worker) {
 			vu.exit() // no Stage runs: the Run is ending
 			return
 		}
-		e := vu.cursor.next()
-		start := time.Now()
-		err := e.attacker.Fire(ctx)
-		elapsed := time.Since(start)
+		vu.attack(ctx, w, seg, vu.cursor.next())
 		if ctx.Err() != nil {
 			// The Run was aborted; a cancelled Attack is not counted.
 			vu.shard.abandon(seg.key)
 			vu.exit()
 			return
 		}
-		vu.shard.finish(statKey{segment: seg.key, attacker: e.name}, elapsed, err != nil)
+		vu.shard.finish(seg.key, &vu.scope)
 
 		// Think Time separates two Attacks, so it follows the Stage that
 		// runs now, and it is cut short when the Virtual User is no longer
@@ -344,6 +420,76 @@ func (vu *virtualUser) run(ctx context.Context, w *worker) {
 			return
 		}
 	}
+}
+
+// attack runs one Attack of e and leaves its outcome in the Virtual User's
+// scope.
+func (vu *virtualUser) attack(ctx context.Context, w *worker, seg *segment, e *mixEntry) {
+	sc := &vu.scope
+	sc.begin(e.name)
+	actx := ctx
+	if seg.attackTimeout > 0 {
+		var cancel context.CancelFunc
+		actx, cancel = context.WithTimeout(ctx, seg.attackTimeout)
+		defer cancel()
+	}
+	start := time.Now()
+	panicked, err := vu.fire(actx, w, e)
+	elapsed := time.Since(start)
+	sc.end()
+
+	var category string
+	switch {
+	case panicked:
+		category = CategoryPanic
+	case err != nil && errors.Is(actx.Err(), context.DeadlineExceeded):
+		category = CategoryTimeout
+	}
+	sc.setOutcome(elapsed, err, category)
+}
+
+// fire calls Fire, turning a panic into an error.
+func (vu *virtualUser) fire(ctx context.Context, w *worker, e *mixEntry) (panicked bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked, err = true, fmt.Errorf("ultron: attacker %q panicked: %v", e.name, r)
+			w.panics.log(e.name, r, debug.Stack())
+		}
+	}()
+	return false, e.attacker.Fire(ctx)
+}
+
+func (vu *virtualUser) state(key reflect.Type) (any, bool) {
+	vu.stateMu.Lock()
+	defer vu.stateMu.Unlock()
+	v, ok := vu.states[key]
+	return v, ok
+}
+
+// setState stores v under key unless a value is already there, and returns
+// the stored value.
+func (vu *virtualUser) setState(key reflect.Type, v any) any {
+	vu.stateMu.Lock()
+	defer vu.stateMu.Unlock()
+	if old, ok := vu.states[key]; ok {
+		return old
+	}
+	if vu.states == nil {
+		vu.states = map[reflect.Type]any{}
+	}
+	vu.states[key] = v
+	return v
+}
+
+func (vu *virtualUser) takeStates() []any {
+	vu.stateMu.Lock()
+	defer vu.stateMu.Unlock()
+	out := make([]any, 0, len(vu.states))
+	for _, v := range vu.states {
+		out = append(out, v)
+	}
+	vu.states = nil
+	return out
 }
 
 // think waits d unless the Virtual User is deactivated first. It returns
@@ -365,13 +511,32 @@ func (vu *virtualUser) think(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// vuIndexKey is the context key of the index of the Virtual User running an
-// Attack.
-type vuIndexKey struct{}
+// panicLogInterval is how often at most the stack of a panic is logged per
+// Attacker.
+const panicLogInterval = 10 * time.Second
 
-// virtualUserIndex returns the index of the Virtual User whose Attack ctx
-// belongs to.
-func virtualUserIndex(ctx context.Context) (int, bool) {
-	i, ok := ctx.Value(vuIndexKey{}).(int)
-	return i, ok
+// panicLog logs panics in Fire, at most one stack per Attacker per
+// panicLogInterval.
+type panicLog struct {
+	mu         sync.Mutex
+	last       map[string]time.Time
+	suppressed map[string]int
+}
+
+func (l *panicLog) log(attacker string, r any, stack []byte) {
+	l.mu.Lock()
+	now := time.Now()
+	if last, ok := l.last[attacker]; ok && now.Sub(last) < panicLogInterval {
+		l.suppressed[attacker]++
+		l.mu.Unlock()
+		return
+	}
+	if l.last == nil {
+		l.last, l.suppressed = map[string]time.Time{}, map[string]int{}
+	}
+	l.last[attacker] = now
+	suppressed := l.suppressed[attacker]
+	l.suppressed[attacker] = 0
+	l.mu.Unlock()
+	slog.Error("ultron: Fire panicked", "attacker", attacker, "panic", fmt.Sprint(r), "suppressed_since_last", suppressed, "stack", string(stack))
 }

@@ -42,6 +42,12 @@ type attackerWeight struct {
 type welcome struct {
 	index          int // the Worker's index, unique within the Controller
 	reportInterval time.Duration
+	// The most Step names, Failure categories and custom metric names per
+	// Attacker.
+	stepLimit, categoryLimit, metricLimit int
+	// cleanupTimeout bounds the wait for the states of discarded Virtual
+	// Users to close.
+	cleanupTimeout time.Duration
 }
 
 // stageShare tells a Worker its share of a Stage's load. Starting a Stage,
@@ -55,6 +61,8 @@ type stageShare struct {
 	from, to  int
 	ramp      time.Duration
 	thinkTime time.Duration
+	// attackTimeout, if positive, bounds each Attack.
+	attackTimeout time.Duration
 	// elapsed is how long ago the Stage started. A duration rather than a
 	// point in time, so the Worker does not depend on clocks agreeing.
 	elapsed time.Duration
@@ -83,6 +91,8 @@ type statsReport struct {
 	// Worker lists every segment of a Stage once the Stage is over for it,
 	// including segments it never started an Attack in.
 	finished []segmentKey
+	// warnings the Worker raised since its previous report.
+	warnings []string
 }
 
 // conn is one end of a Worker↔Controller message stream.
