@@ -5,6 +5,8 @@ package ultron_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -120,5 +122,327 @@ func TestConcurrencyIsSplitEvenlyWithTheRemainderGoingToTheFirstWorkers(t *testi
 		}
 		// 5 Virtual Users for 2s at 100ms per Attack.
 		assertNear(t, "Attacks", int64(attackerRow(t, report, "a").Attacks), 100, 0.05)
+	})
+}
+
+// startWorker starts one resident Worker on cluster and returns the function
+// that stops it, as its process ending does, and the channel its RunWorker
+// error arrives on.
+func startWorker(t *testing.T, cluster *ultron.Cluster, mix *ultron.Mix, name string, opts ...ultron.WorkerOption) (stop func(), errc <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ch <- ultron.RunWorker(ctx, mix, cluster.Worker(name, opts...))
+	}()
+	stop = func() {
+		cancel()
+		<-done
+	}
+	t.Cleanup(stop)
+	return stop, ch
+}
+
+// runAsync starts Run in the background; the returned function waits for
+// its outcome.
+func runAsync(t *testing.T, plan *ultron.Plan, opts ...ultron.Option) func() (*ultron.Report, error) {
+	t.Helper()
+	type outcome struct {
+		report *ultron.Report
+		err    error
+	}
+	ch := make(chan outcome, 1)
+	go func() {
+		r, err := ultron.Run(t.Context(), plan, opts...)
+		ch <- outcome{r, err}
+	}()
+	return func() (*ultron.Report, error) {
+		o := <-ch
+		return o.report, o.err
+	}
+}
+
+func eventsOf(report *ultron.Report, kind ultron.EventKind) []ultron.Event {
+	var out []ultron.Event
+	for _, e := range report.Events {
+		if e.Kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestWorkersRegisterWithTheirNameAndGetIndexesFromZero(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		result := runAsync(t, closedPlan(2, time.Second), cluster.Controller(), ultron.WithExpectedWorkers(2))
+		startWorker(t, cluster, mix, "first")
+		time.Sleep(time.Second) // "first" registers first
+		startWorker(t, cluster, mix, "second")
+		synctest.Wait()
+		start := time.Now() // the Run starts once both are there
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(report.Workers) != 2 {
+			t.Fatalf("Report.Workers = %+v, want 2", report.Workers)
+		}
+		for i, name := range []string{"first", "second"} {
+			w := report.Workers[i]
+			if w.Index != i || w.Name != name || w.Version == "" || !w.JoinTime.Equal(start) || !w.LeaveTime.IsZero() {
+				t.Errorf("Report.Workers[%d] = %+v, want index %d named %q with a version, joined at the start, not left", i, w, i, name)
+			}
+		}
+		if n := len(eventsOf(report, ultron.EventWorkerJoined)); n != 0 {
+			t.Errorf("%d joined events, want none for the Workers there at the start", n)
+		}
+	})
+}
+
+func TestAWorkerWithAnotherMixIsRejectedWithTheReason(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		other := mixOf(newAttacker("b", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		startWorker(t, cluster, mix, "good")
+		_, errc := startWorker(t, cluster, other, "bad")
+
+		report, err := ultron.Run(t.Context(), closedPlan(2, 3*time.Second), cluster.Controller(), ultron.WithMix(mix))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		var rejected *ultron.RejectedError
+		if err := <-errc; !errors.As(err, &rejected) || !strings.Contains(rejected.Reason, "Mix") {
+			t.Errorf("RunWorker of the other Mix = %v, want a RejectedError about the Mix", err)
+		}
+		if len(report.Workers) != 1 || report.Workers[0].Name != "good" {
+			t.Errorf("Report.Workers = %+v, want only the good one", report.Workers)
+		}
+	})
+}
+
+func TestWithoutAMixTheControllerTakesTheFirstWorkersMix(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		other := mixOf(newAttacker("a", sleeping(100*time.Millisecond)), newAttacker("b", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		result := runAsync(t, closedPlan(2, 3*time.Second), cluster.Controller())
+		startWorker(t, cluster, mix, "first")
+		time.Sleep(time.Second)
+		_, errc := startWorker(t, cluster, other, "second")
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		var rejected *ultron.RejectedError
+		if err := <-errc; !errors.As(err, &rejected) {
+			t.Errorf("RunWorker of the second Mix = %v, want a RejectedError", err)
+		}
+		if len(report.Attackers) != 1 || report.Attackers[0].Name != "a" || report.Attackers[0].Attacks == 0 {
+			t.Errorf("Report.Attackers = %+v, want the first Worker's Attacker a", report.Attackers)
+		}
+	})
+}
+
+func TestAWorkerOfAnotherProtocolVersionIsRejected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		startWorker(t, cluster, mix, "good")
+		_, errc := startWorker(t, cluster, mix, "old", ultron.WithProtocolVersion(99))
+
+		if _, err := ultron.Run(t.Context(), closedPlan(2, 3*time.Second), cluster.Controller()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		var rejected *ultron.RejectedError
+		if err := <-errc; !errors.As(err, &rejected) || !strings.Contains(rejected.Reason, "protocol version 99") {
+			t.Errorf("RunWorker = %v, want a RejectedError about protocol version 99", err)
+		}
+	})
+}
+
+func TestARunWaitsForTheExpectedWorkersAtMost60Seconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		startWorker(t, cluster, mix, "only")
+
+		start := time.Now()
+		report, err := ultron.Run(t.Context(), closedPlan(2, time.Second), cluster.Controller(), ultron.WithExpectedWorkers(2))
+		if !errors.Is(err, ultron.ErrWorkerWaitTimeout) {
+			t.Fatalf("Run error = %v, want ErrWorkerWaitTimeout", err)
+		}
+		if waited := time.Since(start); waited != 60*time.Second {
+			t.Errorf("waited %v, want 60s", waited)
+		}
+		if code := ultron.ExitCode(report, err); code != 2 {
+			t.Errorf("ExitCode = %d, want 2", code)
+		}
+	})
+}
+
+func TestARunStartsAsSoonAsTheExpectedWorkersAreThere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		start := time.Now()
+		result := runAsync(t, closedPlan(2, time.Second), cluster.Controller(), ultron.WithExpectedWorkers(2))
+		startWorker(t, cluster, mix, "w1")
+		time.Sleep(10 * time.Second)
+		startWorker(t, cluster, mix, "w2")
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if got := report.StartTime.Sub(start); got != 10*time.Second {
+			t.Errorf("the Run started after %v, want 10s", got)
+		}
+	})
+}
+
+func TestARunDoesNotStartWithFewerWorkersThanTheMinimum(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		startWorkers(t, cluster, mix, "w1", "w2")
+
+		report, err := ultron.Run(t.Context(), closedPlan(2, time.Second), cluster.Controller(),
+			ultron.WithExpectedWorkers(2), ultron.WithMinWorkers(3))
+		if !errors.Is(err, ultron.ErrTooFewWorkers) || report != nil {
+			t.Fatalf("Run = %v, %v; want no Report and ErrTooFewWorkers", report, err)
+		}
+		if code := ultron.ExitCode(report, err); code != 2 {
+			t.Errorf("ExitCode = %d, want 2", code)
+		}
+	})
+}
+
+func TestWhenAWorkerLeavesTheOthersTakeOverItsLoadAndItsReportedDataStays(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTracker("a", 100*time.Millisecond)
+		mix := mixOf(a)
+		cluster := ultron.NewCluster()
+		stop0, _ := startWorker(t, cluster, mix, "w0")
+		result := runAsync(t, closedPlan(4, 10*time.Second), cluster.Controller(), ultron.WithExpectedWorkers(2))
+		time.Sleep(time.Second)
+		startWorker(t, cluster, mix, "w1")
+
+		time.Sleep(3*time.Second + 50*time.Millisecond) // 3s into the Run
+		if got := a.busyNow(); !equalCounts(got, map[int]int{0: 2, 1: 2}) {
+			t.Fatalf("busy Virtual Users per Worker = %v, want 2 and 2", got)
+		}
+		time.Sleep(450 * time.Millisecond) // just after w0's report at 3s
+		stop0()
+		left := time.Now()
+		time.Sleep(time.Second + 50*time.Millisecond) // between two Attacks
+		if got := a.busyNow(); !equalCounts(got, map[int]int{1: 4}) {
+			t.Errorf("busy Virtual Users per Worker after w0 left = %v, want 4 on Worker 1", got)
+		}
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		// w0 reported its Attacks up to 3s: 2 Virtual Users × 30 Attacks,
+		// all counted; w1 ran 2 for 3.5s and 4 for 6.5s.
+		a.mu.Lock()
+		w0 := a.attacks[0]
+		a.mu.Unlock()
+		if w0 < 60 {
+			t.Fatalf("Worker 0 started %d Attacks, want at least 60", w0)
+		}
+		assertNear(t, "Attacks", int64(attackerRow(t, report, "a").Attacks), 60+70+260, 0.03)
+
+		leftEvents := eventsOf(report, ultron.EventWorkerLeft)
+		if len(leftEvents) != 1 || leftEvents[0].Worker == nil || leftEvents[0].Worker.Index != 0 || !leftEvents[0].Time.Equal(left) {
+			t.Errorf("left events = %+v, want Worker 0 at %v", leftEvents, left)
+		}
+		if n := len(eventsOf(report, ultron.EventRebalanced)); n != 1 {
+			t.Errorf("%d rebalanced events, want 1", n)
+		}
+		if w := report.Workers[0]; !w.LeaveTime.Equal(left) {
+			t.Errorf("Worker 0 LeaveTime = %v, want %v", w.LeaveTime, left)
+		}
+		if report.EndReason != ultron.EndCompleted {
+			t.Errorf("EndReason = %q, want completed", report.EndReason)
+		}
+	})
+}
+
+func TestAWorkerJoiningMidStageTakesItsShareAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTracker("a", 100*time.Millisecond)
+		mix := mixOf(a)
+		cluster := ultron.NewCluster()
+		startWorker(t, cluster, mix, "w0")
+		// The Ramp goes from 0 to 6 over 6s; w1 joins at 3s, when the
+		// level is 3: from then on both follow half of the curve.
+		result := runAsync(t, planOf(ultron.Stage{
+			Load: ultron.ClosedModel{Concurrency: 6, Ramp: 6 * time.Second},
+			Exit: ultron.ExitAfter(10 * time.Second),
+		}), cluster.Controller())
+		time.Sleep(3*time.Second + 10*time.Millisecond)
+		startWorker(t, cluster, mix, "w1")
+		// The Virtual Users w0 gives up finish their Attack first.
+		time.Sleep(150 * time.Millisecond)
+		if got := a.busyNow(); !equalCounts(got, map[int]int{0: 1, 1: 1}) {
+			t.Errorf("busy Virtual Users per Worker right after w1 joined = %v, want 1 and 1", got)
+		}
+		time.Sleep(4*time.Second + 45*time.Millisecond) // Steady, between two Attacks
+		if got := a.busyNow(); !equalCounts(got, map[int]int{0: 3, 1: 3}) {
+			t.Errorf("busy Virtual Users per Worker in Steady = %v, want 3 and 3", got)
+		}
+
+		report, err := result()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		joined := eventsOf(report, ultron.EventWorkerJoined)
+		if len(joined) != 1 || joined[0].Worker == nil || joined[0].Worker.Name != "w1" {
+			t.Errorf("joined events = %+v, want w1", joined)
+		}
+		if n := len(eventsOf(report, ultron.EventRebalanced)); n != 1 {
+			t.Errorf("%d rebalanced events, want 1", n)
+		}
+		if steady := report.Stages[0].Steady; steady == nil || !steady.Final {
+			t.Errorf("Steady segment = %+v, want final", steady)
+		}
+	})
+}
+
+func TestARunIsAbortedWhenFewerWorkersThanTheMinimumRemain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		cluster := ultron.NewCluster()
+		stop0, _ := startWorker(t, cluster, mix, "w0")
+		startWorker(t, cluster, mix, "w1")
+		result := runAsync(t, closedPlan(4, time.Minute), cluster.Controller(), ultron.WithExpectedWorkers(2), ultron.WithMinWorkers(2))
+		time.Sleep(5 * time.Second)
+		stop0()
+		left := time.Now()
+
+		report, err := result()
+		if !errors.Is(err, ultron.ErrTooFewWorkers) {
+			t.Fatalf("Run error = %v, want ErrTooFewWorkers", err)
+		}
+		if report == nil || report.EndReason != ultron.EndTooFewWorkers || report.EndDetail == "" {
+			t.Fatalf("Report = %+v, want EndTooFewWorkers with a detail", report)
+		}
+		if !report.EndTime.Equal(left) {
+			t.Errorf("EndTime = %v, want when w0 left, %v", report.EndTime, left)
+		}
+		if report.Attackers[0].Attacks == 0 {
+			t.Error("no Attacks counted, want those reported before the abort")
+		}
+		if code := ultron.ExitCode(report, err); code != 2 {
+			t.Errorf("ExitCode = %d, want 2", code)
+		}
 	})
 }
