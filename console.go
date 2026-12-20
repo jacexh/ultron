@@ -24,7 +24,7 @@ type ConsoleOutput struct {
 	mu        sync.Mutex
 	info      RunInfo
 	lastPrint time.Time
-	totals    map[string]*promCount // by Attacker, so far
+	totals    map[string]*attackCount // by Attacker, so far
 }
 
 // ConsoleOption configures a ConsoleOutput.
@@ -54,7 +54,7 @@ func NewConsoleOutput(w io.Writer, opts ...ConsoleOption) *ConsoleOutput {
 func (o *ConsoleOutput) OnRunStart(_ context.Context, info RunInfo) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.info, o.lastPrint, o.totals = info, info.StartTime, map[string]*promCount{}
+	o.info, o.lastPrint, o.totals = info, info.StartTime, map[string]*attackCount{}
 	_, err := fmt.Fprintf(o.w, "Run %q started: %d Stage(s)%s\n", info.Plan, len(info.Stages), labelsText(info.Labels))
 	return err
 }
@@ -66,7 +66,7 @@ func (o *ConsoleOutput) OnTimePoint(_ context.Context, p TimePoint) error {
 	for _, a := range p.Attackers {
 		c := o.totals[a.Name]
 		if c == nil {
-			c = &promCount{}
+			c = &attackCount{}
 			o.totals[a.Name] = c
 		}
 		c.n += a.Attacks

@@ -50,8 +50,8 @@ type PrometheusOutput struct {
 	mu       sync.Mutex
 	stages   []Stage
 	labels   []promLabel // of the Run
-	attacks  map[promKey]*promCount
-	steps    map[promKey]*promCount
+	attacks  map[promKey]*attackCount
+	steps    map[promKey]*attackCount
 	dropped  map[int]uint64
 	last     *TimePoint
 	attacker map[string]int // Mix order, for a stable exposition
@@ -62,7 +62,7 @@ type promKey struct {
 	attacker, step string
 }
 
-type promCount struct{ n, failures uint64 }
+type attackCount struct{ n, failures uint64 }
 
 type promLabel struct{ name, value string }
 
@@ -77,8 +77,8 @@ func NewPrometheusOutput() *PrometheusOutput {
 func (o *PrometheusOutput) reset(info RunInfo) {
 	o.stages = info.Stages
 	o.labels = promRunLabels(info.Labels)
-	o.attacks = map[promKey]*promCount{}
-	o.steps = map[promKey]*promCount{}
+	o.attacks = map[promKey]*attackCount{}
+	o.steps = map[promKey]*attackCount{}
 	o.dropped = map[int]uint64{}
 	o.attacker = map[string]int{}
 	o.last = nil
@@ -97,10 +97,10 @@ func (o *PrometheusOutput) OnRunStart(_ context.Context, info RunInfo) error {
 func (o *PrometheusOutput) OnTimePoint(_ context.Context, p TimePoint) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	add := func(m map[promKey]*promCount, k promKey, n, failures uint64) {
+	add := func(m map[promKey]*attackCount, k promKey, n, failures uint64) {
 		c := m[k]
 		if c == nil {
-			c = &promCount{}
+			c = &attackCount{}
 			m[k] = c
 		}
 		c.n += n
@@ -231,7 +231,7 @@ func (o *PrometheusOutput) write(b *bytes.Buffer) {
 }
 
 // sortedKeys orders series by stage, Attacker in Mix order, then Step.
-func (o *PrometheusOutput) sortedKeys(m map[promKey]*promCount) []promKey {
+func (o *PrometheusOutput) sortedKeys(m map[promKey]*attackCount) []promKey {
 	keys := slices.Collect(maps.Keys(m))
 	slices.SortFunc(keys, func(a, b promKey) int {
 		return cmp.Or(cmp.Compare(a.stage, b.stage), cmp.Compare(o.attacker[a.attacker], o.attacker[b.attacker]),
