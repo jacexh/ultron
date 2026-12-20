@@ -9,8 +9,10 @@
 //
 // -counter says how Attacks are counted:
 //
-//   - report: Fire does nothing; the count is the Attacks of the Report's
-//     time points cut during the window (the Throughput ultron reports).
+//   - report: Fire does nothing; the figure is the Throughput of the whole
+//     Run, warm-up included, from its Report. (The time points are cut on
+//     the Controller's clock and the Worker reports on its own, so a window
+//     of time points can be one report period off.)
 //   - vu: Fire adds one to a counter of its own Virtual User.
 //   - shared: Fire adds one to a counter shared by all, as the v2 baseline
 //     did. Past a few million Attacks per second on several cores, that
@@ -190,31 +192,11 @@ func main() {
 	if report != nil {
 		attacks = report.Total.Attacks
 		if counter == "report" {
-			tps = throughput(report, from, to)
+			tps = report.Total.Throughput
 		}
 	}
 	fmt.Printf("RESULT raw=%v counter=%s procs=%d users=%d sleep=%s tps=%.0f goroutines=%d report_attacks=%d wake_lag=%s yield_lag=%s\n",
 		*raw, counter, *procs, *users, sleep, tps, goroutines, attacks, wakeLag.Round(time.Millisecond), yieldLag.Round(time.Millisecond))
-}
-
-// throughput is the Throughput of the time points of r cut between from and
-// to.
-func throughput(r *ultron.Report, from, to time.Time) float64 {
-	var attacks uint64
-	var span time.Duration
-	for _, p := range r.TimeSeries {
-		if p.Time.Add(-p.Interval).Before(from) || p.Time.After(to) {
-			continue
-		}
-		span += p.Interval
-		for _, a := range p.Attackers {
-			attacks += a.Attacks
-		}
-	}
-	if span == 0 {
-		return 0
-	}
-	return float64(attacks) / span.Seconds()
 }
 
 func writeProfile(name, path string) {
