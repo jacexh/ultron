@@ -124,7 +124,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
     }
   }
 
-  const wanted = Math.max(form.expectedWorkers, 1)
+  const wanted = form.expectedWorkers
   return (
     <Page>
       <PageTitle

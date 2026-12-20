@@ -51,6 +51,15 @@ describe('plan form', () => {
     expect(curve).toHaveAccessibleName(/stage 3 holds 200 per second until 7 min\.$/)
   })
 
+  it('says the run waits for more workers only when it is asked to wait for them', async () => {
+    open(new FakeBackend({ workers: { online: [], left: [] } }))
+    await screen.findByRole('heading', { name: 'Plan a run' })
+    expect(screen.getByText(/0 workers online/)).not.toHaveTextContent(/waits for/)
+    await userEvent.click(screen.getByRole('button', { name: /More settings/ }))
+    await setNumber('Workers to wait for', '2')
+    expect(screen.getByText(/0 workers online/)).toHaveTextContent('0 workers online; the run waits for 2 more.')
+  })
+
   it('starts a Run of the Plan as edited', async () => {
     const backend = new FakeBackend()
     open(backend)
