@@ -51,6 +51,15 @@ func (m *Mix) validate() error {
 	return nil
 }
 
+// names returns the names of the Attackers in Mix order.
+func (m *Mix) names() []string {
+	out := make([]string, 0, len(m.entries))
+	for _, e := range m.entries {
+		out = append(out, e.name)
+	}
+	return out
+}
+
 // sequence lays the Attackers out in one weighted cycle using smooth weighted
 // round-robin, so that every Attacker appears exactly weight/gcd times and the
 // appearances are spread evenly.

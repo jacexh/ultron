@@ -352,3 +352,59 @@ func TestTheGracePeriodOfAbortOnFailCanBeSet(t *testing.T) {
 		}
 	})
 }
+
+func TestPlansWithInvalidThresholdsAreRejectedBeforeTheyStart(t *testing.T) {
+	mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+	cases := map[string]struct {
+		threshold ultron.Threshold
+		want      string
+	}{
+		"unknown Attacker":          {ultron.For("nope").P99().AtMost(time.Second), `"nope"`},
+		"Dropped of one Attacker":   {ultron.For("a").DroppedRatio().AtMost(0.1), "ForAll"},
+		"quantile out of range":     {ultron.ForAll().Quantile(1.5).AtMost(time.Second), "quantile"},
+		"ratio above 1":             {ultron.ForAll().FailureRatio().AtMost(2), "ratio"},
+		"negative throughput":       {ultron.ForAll().Throughput().AtLeast(-1), "rate"},
+		"custom without a function": {ultron.Custom("x", nil), "function"},
+		"zero Threshold":            {ultron.Threshold{}, "Threshold"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			plan := closedPlan(1, time.Second)
+			plan.Threshold(c.threshold)
+			_, err := ultron.Run(t.Context(), plan, ultron.WithMix(mix))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Run error = %v, want one mentioning %q", err, c.want)
+			}
+			if code := ultron.ExitCode(nil, err); code != 2 {
+				t.Errorf("ExitCode = %d, want 2", code)
+			}
+		})
+	}
+	t.Run("on a Stage", func(t *testing.T) {
+		plan := planOf(ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(time.Second), Thresholds: []ultron.Threshold{ultron.For("nope").P99().AtMost(time.Second)}})
+		if _, err := ultron.Run(t.Context(), plan, ultron.WithMix(mix)); err == nil || !strings.Contains(err.Error(), "stage 0") {
+			t.Errorf("Run error = %v, want one naming stage 0", err)
+		}
+	})
+}
+
+func TestABuiltInThresholdCanBeBuiltBackFromItsSpec(t *testing.T) {
+	for _, th := range []ultron.Threshold{
+		ultron.For("login").P99().AtMost(200 * time.Millisecond).AbortOnFail(),
+		ultron.ForAll().FailureRatio().AtMost(0.01),
+		ultron.ForAll().Throughput().AtLeast(100),
+		ultron.ForAll().DroppedRatio().AtMost(0.001),
+		ultron.NoWarnings(),
+	} {
+		back, err := th.Spec().Threshold()
+		if err != nil || back.Spec() != th.Spec() || back.String() != th.String() {
+			t.Errorf("%v built back as %v, %v", th, back, err)
+		}
+	}
+	if _, err := ultron.Custom("x", func(*ultron.SegmentReport) bool { return true }).Spec().Threshold(); err == nil {
+		t.Error("a custom Threshold was built back from its spec, want an error")
+	}
+	if _, err := (ultron.ThresholdSpec{Kind: ultron.ThresholdQuantile, Quantile: 2}).Threshold(); err == nil {
+		t.Error("an invalid spec was built, want an error")
+	}
+}

@@ -254,6 +254,9 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	if err := cfg.mix.validate(); err != nil {
 		return nil, err
 	}
+	if err := plan.validateTargets(cfg.mix.names()); err != nil {
+		return nil, err
+	}
 
 	// The nodes outlive ctx: when it ends, the Controller aborts the Run
 	// through the Worker and waits for its last report.

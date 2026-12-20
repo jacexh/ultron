@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -46,7 +47,7 @@ const (
 type ThresholdSpec struct {
 	// Attacker is the Attacker whose row is checked; empty means all of
 	// them together.
-	Attacker string `json:"attacker,omitempty"`
+	Attacker string        `json:"attacker,omitempty"`
 	Kind     ThresholdKind `json:"kind"`
 	// Quantile is the quantile checked by ThresholdQuantile, in (0, 1].
 	Quantile float64 `json:"quantile,omitempty"`
@@ -461,4 +462,26 @@ func (r *runState) abortOnFail(now time.Time, grace time.Duration) bool {
 		}
 	}
 	return false
+}
+
+// validateTargets rejects a Threshold aimed at an Attacker that is not one of
+// names, the Attackers of the Mix.
+func (p *Plan) validateTargets(names []string) error {
+	check := func(ts []Threshold) error {
+		for _, t := range ts {
+			if a := t.spec.Attacker; a != "" && !slices.Contains(names, a) {
+				return fmt.Errorf("ultron: threshold %q: the Mix has no Attacker named %q", t.String(), a)
+			}
+		}
+		return nil
+	}
+	if err := check(p.thresholds); err != nil {
+		return fmt.Errorf("%w (plan %q)", err, p.name)
+	}
+	for i, s := range p.stages {
+		if err := check(s.Thresholds); err != nil {
+			return fmt.Errorf("ultron: stage %d of plan %q: %w", i, p.name, err)
+		}
+	}
+	return nil
 }
