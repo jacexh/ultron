@@ -3,8 +3,11 @@ package ultron
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc"
 )
 
 // Option configures Run.
@@ -34,7 +37,10 @@ type config struct {
 	workerWait      time.Duration
 	lossTimeout     time.Duration
 	// transport, if set, is where Workers connect: the Run is distributed.
-	transport listener
+	// WithListener sets it up from netListener and serverOptions.
+	transport     listener
+	netListener   net.Listener
+	serverOptions []grpc.ServerOption
 
 	// beforeDispatch, if set, is handed to the Worker (see
 	// worker.beforeDispatch).
@@ -320,7 +326,7 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	if err := plan.validateForRun(); err != nil {
 		return nil, err
 	}
-	local := cfg.transport == nil
+	local := cfg.transport == nil && cfg.netListener == nil
 	if local && cfg.mix == nil {
 		return nil, errors.New("ultron: no Mix to run; pass WithMix")
 	}
@@ -341,7 +347,12 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	defer wg.Wait()
 
 	l := cfg.transport
-	if local {
+	switch {
+	case cfg.netListener != nil:
+		g := newGRPCListener(cfg.netListener, cfg.serverOptions...)
+		defer g.Close()
+		l = g
+	case local:
 		// Local: one Controller and one Worker over the in-process
 		// transport.
 		inProcess := newInProcessListener()
@@ -355,8 +366,14 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 	if cfg.onController != nil {
 		cfg.onController(c)
 	}
-	wg.Go(func() { c.serve(nodes, l) })
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		c.serve(nodes, l)
+	}()
 	report, err := c.runPlan(ctx, plan)
+	// Let the Workers go before the listener closes.
 	stopNodes()
+	<-served
 	return report, err
 }

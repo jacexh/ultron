@@ -17,3 +17,13 @@ vet:
 .PHONY: benchmark
 benchmark:
 	go test -run='^$$' -bench=. $(PACKAGES)
+
+# Regenerates the gRPC code of the Controller↔Worker protocol; needs protoc,
+# protoc-gen-go and protoc-gen-go-grpc. The generated code is committed, so
+# building does not need them.
+.PHONY: proto
+proto:
+	protoc --proto_path=proto \
+		--go_out=. --go_opt=module=github.com/jacexh/ultron/v3 \
+		--go-grpc_out=. --go-grpc_opt=module=github.com/jacexh/ultron/v3 \
+		proto/ultron/v3/ultron.proto

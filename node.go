@@ -8,6 +8,8 @@ import (
 	"os"
 	"runtime/debug"
 	"time"
+
+	"google.golang.org/grpc"
 )
 
 // WorkerOption configures RunWorker.
@@ -19,8 +21,10 @@ type workerConfig struct {
 	oneShot        bool
 	connectTimeout time.Duration
 	retryInterval  time.Duration
-	// dial connects to the Controller; it defaults to gRPC to address.
-	dial func(ctx context.Context) (workerConn, error)
+	// dial connects to the Controller; it defaults to gRPC to address,
+	// with dialOptions.
+	dial        func(ctx context.Context) (workerConn, error)
+	dialOptions []grpc.DialOption
 
 	// beforeDispatch and protocolVersion are for tests (see worker).
 	beforeDispatch  func()
@@ -94,7 +98,7 @@ func RunWorker(ctx context.Context, mix *Mix, opts ...WorkerOption) error {
 		if cfg.address == "" {
 			return errors.New("ultron: no Controller to connect to; pass WithControllerAddress")
 		}
-		cfg.dial = grpcDialer(cfg.address)
+		cfg.dial = grpcDialer(cfg.address, cfg.dialOptions)
 	}
 	return runWorker(ctx, mix, &cfg)
 }
