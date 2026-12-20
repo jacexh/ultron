@@ -115,11 +115,30 @@ func (c *controller) run(ctx, nodes context.Context, l listener) (*Report, error
 
 	// end returns the final Report once the Run is over.
 	aborted := ctx.Done()
+	var abortErr error // what Run returns once aborted: nil when a Threshold aborted it
 	end := func(now time.Time) (*Report, error) {
 		if aborted == nil {
-			return c.finish(now, EndAborted), context.Cause(ctx)
+			return c.finish(now, EndAborted), abortErr
 		}
 		return c.finish(now, EndCompleted), nil
+	}
+	// abort cancels the Attacks in progress and waits for the Worker to
+	// report them, for as long as it may wait for them itself plus two
+	// report periods.
+	abort := func(now time.Time) error {
+		aborted = nil
+		if exit != nil {
+			exit.Stop()
+			exit = nil
+		}
+		c.mu.Lock()
+		c.state.abort(now)
+		c.mu.Unlock()
+		if err := conn.Send(nodes, controllerMessage{stop: &stopOrder{abort: true}}); err != nil {
+			return err
+		}
+		abortWait = time.NewTimer(c.cfg.abortTimeout + 2*c.cfg.reportInterval)
+		return nil
 	}
 
 	var recvErr error
@@ -127,25 +146,13 @@ func (c *controller) run(ctx, nodes context.Context, l listener) (*Report, error
 	for {
 		select {
 		case <-aborted:
-			// Cancel the Attacks in progress and wait for the Worker to
-			// report them, for as long as it may wait for them itself plus
-			// two report periods.
-			aborted = nil
-			now := time.Now()
-			if exit != nil {
-				exit.Stop()
-				exit = nil
+			abortErr = context.Cause(ctx)
+			if now := time.Now(); abort(now) != nil {
+				return c.finish(now, EndAborted), abortErr
 			}
-			c.mu.Lock()
-			c.state.abort(now)
-			c.mu.Unlock()
-			if err := conn.Send(nodes, controllerMessage{stop: &stopOrder{abort: true}}); err != nil {
-				return c.finish(now, EndAborted), context.Cause(ctx)
-			}
-			abortWait = time.NewTimer(c.cfg.abortTimeout + 2*c.cfg.reportInterval)
 
 		case now := <-timerC(abortWait):
-			return c.finish(now, EndAborted), context.Cause(ctx)
+			return c.finish(now, EndAborted), abortErr
 
 		case now := <-ticker.C:
 			c.mu.Lock()
@@ -161,7 +168,7 @@ func (c *controller) run(ctx, nodes context.Context, l listener) (*Report, error
 		case m, ok := <-msgs:
 			if !ok {
 				if aborted == nil {
-					return c.finish(time.Now(), EndAborted), context.Cause(ctx)
+					return c.finish(time.Now(), EndAborted), abortErr
 				}
 				if errors.Is(recvErr, io.EOF) {
 					recvErr = errors.New("ultron: the Worker disconnected")
@@ -176,10 +183,15 @@ func (c *controller) run(ctx, nodes context.Context, l listener) (*Report, error
 			c.state.ingest(localWorker, m.stats, now)
 			exitMet := aborted != nil && c.state.attacksExitMet()
 			done := c.state.done()
+			failed := aborted != nil && !done && c.state.abortOnFail(now, c.cfg.thresholdGrace)
 			c.mu.Unlock()
 			switch {
 			case done:
 				return end(now)
+			case failed:
+				if abort(now) != nil {
+					return c.finish(now, EndAborted), nil
+				}
 			case exitMet:
 				if err := startStage(c.state.current+1, now); err != nil {
 					return nil, err
@@ -356,7 +368,9 @@ func (r *runState) abort(now time.Time) {
 	}
 	r.current = len(r.stages)
 	r.end = now
-	r.endReason = EndAborted
+	if r.endReason == "" {
+		r.endReason = EndAborted
+	}
 }
 
 // labels returns a copy of the labels of the Run.

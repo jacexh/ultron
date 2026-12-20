@@ -24,6 +24,7 @@ type config struct {
 	abortTimeout                          time.Duration
 	finalize                              time.Duration
 	startLagLimit                         time.Duration
+	thresholdGrace                        time.Duration
 
 	// beforeDispatch, if set, is handed to the Worker (see
 	// worker.beforeDispatch).
@@ -40,6 +41,7 @@ const (
 	defaultAbortTimeout    = 10 * time.Second
 	defaultFinalizeTimeout = 30 * time.Second
 	defaultStartLagLimit   = 100 * time.Millisecond
+	defaultThresholdGrace  = 10 * time.Second
 )
 
 // defaultQuantiles are the quantiles a time point carries unless
@@ -182,6 +184,18 @@ func WithStartLagWarning(d time.Duration) Option {
 	}
 }
 
+// WithThresholdGracePeriod sets how long after its Steady segment starts a
+// Stage is not checked against the Thresholds set to AbortOnFail, so that a
+// few early figures do not abort the Run. The default is ten seconds.
+// Negative values are ignored.
+func WithThresholdGracePeriod(d time.Duration) Option {
+	return func(c *config) {
+		if d >= 0 {
+			c.thresholdGrace = d
+		}
+	}
+}
+
 // WithMetricLimit sets how many distinct custom metric names (see Count and
 // Observe) an Attacker may have; the metrics beyond it are dropped, with one
 // warning. The default is 20. Non-positive values are ignored.
@@ -222,6 +236,7 @@ func Run(ctx context.Context, plan *Plan, opts ...Option) (*Report, error) {
 		abortTimeout:   defaultAbortTimeout,
 		finalize:       defaultFinalizeTimeout,
 		startLagLimit:  defaultStartLagLimit,
+		thresholdGrace: defaultThresholdGrace,
 		stepLimit:      defaultStepLimit,
 		categoryLimit:  defaultCategoryLimit,
 		metricLimit:    defaultMetricLimit,

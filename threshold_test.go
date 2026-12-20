@@ -3,6 +3,7 @@ package ultron_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -234,6 +235,120 @@ func TestACustomThresholdDecidesOnTheStatisticsOfTheSteadySegment(t *testing.T) 
 		assertVerdicts(t, report, 1, map[string]ultron.Verdict{"at least 25 Attacks": ultron.VerdictFailed})
 		if len(seen) != 2 || seen[0].Stage != 0 || seen[1].Stage != 1 || seen[0].Phase != ultron.PhaseSteady || !seen[0].Final {
 			t.Errorf("the function saw %+v, want the final Steady segments of Stages 0 and 1", seen)
+		}
+	})
+}
+
+func TestAStageEndingDuringItsRampLeavesItsThresholdsUndecidedAndTheRunFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))
+		plan := planOf(ultron.Stage{
+			Load: ultron.ClosedModel{Concurrency: 10, Ramp: time.Minute},
+			Exit: ultron.ExitAfterAttacks(5),
+		})
+		plan.Threshold(ultron.ForAll().FailureRatio().AtMost(0))
+		report := runLocal(t, plan, mix)
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
+		if report.EndReason != ultron.EndCompleted || report.Verdict != ultron.VerdictFailed {
+			t.Errorf("EndReason, Verdict = %q, %q; want completed, failed", report.EndReason, report.Verdict)
+		}
+		if code := ultron.ExitCode(report, nil); code != 1 {
+			t.Errorf("ExitCode = %d, want 1", code)
+		}
+	})
+}
+
+func TestAnAbortedRunFailsAndJudgesOnlyTheSegmentsFinalizedBeforeTheAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Stage 0 ends at 2s and is judged; the user stops the Run at 3.5s,
+		// during Stage 1; Stage 2 never starts.
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(2 * time.Second)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(time.Minute)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(time.Minute)},
+		)
+		plan.Threshold(ultron.ForAll().FailureRatio().AtMost(0))
+		report := abortAfter(t, 3500*time.Millisecond, plan, mixOf(newAttacker("a", sleeping(100*time.Millisecond))))
+		assertVerdicts(t, report, 0, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictPassed})
+		assertVerdicts(t, report, 2, map[string]ultron.Verdict{"all failure ratio <= 0": ultron.VerdictUndecided})
+		if report.Verdict != ultron.VerdictFailed {
+			t.Errorf("Verdict = %q, want failed", report.Verdict)
+		}
+		if code := ultron.ExitCode(report, context.Canceled); code != 2 {
+			t.Errorf("ExitCode = %d, want 2", code)
+		}
+	})
+}
+
+func TestExitCodeIsTwoWhenTheRunCouldNotRun(t *testing.T) {
+	if code := ultron.ExitCode(nil, errors.New("no Mix")); code != 2 {
+		t.Errorf("ExitCode = %d, want 2", code)
+	}
+}
+
+func TestAPlanWithoutThresholdsPassesWhenItCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		report := runLocal(t, closedPlan(1, time.Second), mixOf(newAttacker("a", sleeping(100*time.Millisecond))))
+		if report.Verdict != ultron.VerdictPassed || ultron.ExitCode(report, nil) != 0 {
+			t.Errorf("Verdict, ExitCode = %q, %d; want passed, 0", report.Verdict, ultron.ExitCode(report, nil))
+		}
+	})
+}
+
+// failingAfter returns a Fire function that takes d and fails.
+func failingAfter(d time.Duration) func(context.Context) error {
+	return func(context.Context) error {
+		time.Sleep(d)
+		return errors.New("boom")
+	}
+}
+
+func TestAThresholdSetToAbortOnFailAbortsTheRunAfterTheGracePeriodOfTheSteadySegment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Every Attack fails. The Steady segment starts at 5s; the first ten
+		// seconds of it are not checked, so the report at 15s aborts the Run.
+		plan := planOf(
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1, Ramp: 5 * time.Second}, Exit: ultron.ExitAfter(time.Minute)},
+			ultron.Stage{Load: ultron.ClosedModel{Concurrency: 1}, Exit: ultron.ExitAfter(time.Minute)},
+		)
+		plan.Threshold(
+			ultron.ForAll().P99().AtMost(time.Second),
+			ultron.ForAll().FailureRatio().AtMost(0.1).AbortOnFail(),
+		)
+		start := time.Now()
+		report, err := ultron.Run(t.Context(), plan, ultron.WithMix(mixOf(newAttacker("a", failingAfter(100*time.Millisecond)))))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if report.EndReason != ultron.EndThresholdFailed || !strings.Contains(report.EndDetail, "all failure ratio <= 0.1") {
+			t.Errorf("EndReason, EndDetail = %q, %q; want the Threshold that failed", report.EndReason, report.EndDetail)
+		}
+		if got := report.EndTime.Sub(start); got != 15*time.Second {
+			t.Errorf("the Run was aborted after %v, want 15s", got)
+		}
+		if !report.Stages[1].StartTime.IsZero() {
+			t.Errorf("Stage 1 started at %v, want never", report.Stages[1].StartTime)
+		}
+		if report.Verdict != ultron.VerdictFailed {
+			t.Errorf("Verdict = %q, want failed", report.Verdict)
+		}
+		if code := ultron.ExitCode(report, err); code != 1 {
+			t.Errorf("ExitCode = %d, want 1", code)
+		}
+	})
+}
+
+func TestTheGracePeriodOfAbortOnFailCanBeSet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := closedPlan(1, time.Minute)
+		plan.Threshold(ultron.ForAll().FailureRatio().AtMost(0.1).AbortOnFail())
+		start := time.Now()
+		report := runLocal(t, plan, mixOf(newAttacker("a", failingAfter(100*time.Millisecond))), ultron.WithThresholdGracePeriod(2*time.Second))
+		if report.EndReason != ultron.EndThresholdFailed {
+			t.Errorf("EndReason = %q, want %q", report.EndReason, ultron.EndThresholdFailed)
+		}
+		if got := report.EndTime.Sub(start); got != 2*time.Second {
+			t.Errorf("the Run was aborted after %v, want 2s", got)
 		}
 	})
 }

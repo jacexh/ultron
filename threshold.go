@@ -431,3 +431,34 @@ func runVerdict(rep *Report) Verdict {
 	}
 	return VerdictPassed
 }
+
+// abortOnFail checks the Thresholds of the running Stage set to AbortOnFail
+// on its Steady segment so far, unless the segment started less than grace
+// ago. When one is not met, it records it as the reason the Run ends and
+// returns true.
+func (r *runState) abortOnFail(now time.Time, grace time.Duration) bool {
+	st := r.runningStage()
+	if st == nil || now.Sub(st.start.Add(rampOf(st.stage.Load))) < grace {
+		return false
+	}
+	var seg *SegmentReport
+	for _, t := range r.plan.thresholdsOf(r.current) {
+		if !t.spec.AbortOnFail {
+			continue
+		}
+		if seg == nil {
+			if seg = r.segmentReport(r.current, PhaseSteady, now); seg == nil {
+				return false
+			}
+		}
+		if res := t.judge(seg, st.stage.Load, r.warnings()); res.Verdict == VerdictFailed {
+			r.endReason = EndThresholdFailed
+			r.endDetail = fmt.Sprintf("threshold %q was not met on stage %d", res.Threshold, r.current)
+			if res.Observed != "" {
+				r.endDetail += ": observed " + res.Observed
+			}
+			return true
+		}
+	}
+	return false
+}
