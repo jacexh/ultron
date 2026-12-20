@@ -502,6 +502,33 @@ func TestALostWorkerStopsFirstThenTheControllerRebalancesAndItComesBackAsANewWor
 	})
 }
 
+func TestAWorkerWhoseSendsBlockStillStopsItsLoadAtTheLossTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTracker("a", 100*time.Millisecond)
+		mix := mixOf(a)
+		cluster := ultron.NewCluster()
+		start := time.Now()
+		result := runAsync(t, closedPlan(4, 20*time.Second), cluster.Controller(), ultron.WithExpectedWorkers(2))
+		startWorker(t, cluster, mix, "w0")
+		time.Sleep(10 * time.Millisecond)
+		startWorker(t, cluster, mix, "w1")
+
+		// After the messages at 3s the network of w0 stalls: what it sends
+		// next, its report at 4s, never leaves.
+		time.Sleep(3*time.Second + 50*time.Millisecond - time.Since(start))
+		cluster.Clog("w0")
+
+		// w0 still gives up 5s after it last heard from the Controller.
+		time.Sleep(5 * time.Second) // 8.05s
+		if got := a.busyNow(); !equalCounts(got, map[int]int{1: 2}) {
+			t.Errorf("busy Virtual Users at 8.05s = %v, want only Worker 1's 2", got)
+		}
+		if _, err := result(); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	})
+}
+
 func TestASegmentIsFinalizedWithoutTheWorkersThatDoNotReportInTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mix := mixOf(newAttacker("a", sleeping(100*time.Millisecond)))

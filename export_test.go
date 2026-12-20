@@ -70,6 +70,17 @@ func (c *Cluster) Partition(name string) {
 	}
 }
 
+// Clog makes the network of the named Worker go silent as a stalled TCP
+// connection does: every message is lost, and once its flow-control window
+// is full a send blocks until the connection is closed.
+func (c *Cluster) Clog(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.pipes[name] {
+		p.clog()
+	}
+}
+
 // Disconnect closes the connections of the named Worker.
 func (c *Cluster) Disconnect(name string) {
 	c.mu.Lock()

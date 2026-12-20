@@ -272,11 +272,20 @@ type pipeState struct {
 	// cut, once set, makes the pipe lose every message from then on in
 	// both directions without closing: a network partition.
 	cut atomic.Bool
+	// clogged, once set with cut, makes a send block until the pipe is
+	// closed: a stalled network whose flow-control window is full.
+	clogged atomic.Bool
 }
 
 // partition makes the pipe lose every message from now on, as a network
 // that went silent does.
 func (p *pipeEnd[Out, In]) partition() { p.state.cut.Store(true) }
+
+// clog cuts the pipe and makes every send block until it is closed.
+func (p *pipeEnd[Out, In]) clog() {
+	p.state.clogged.Store(true)
+	p.state.cut.Store(true)
+}
 
 type pipeEnd[Out, In any] struct {
 	out   chan<- Out
@@ -297,7 +306,16 @@ func (p *pipeEnd[Out, In]) Send(ctx context.Context, m Out) error {
 	default:
 	}
 	if p.state.cut.Load() {
-		return nil
+		if !p.state.clogged.Load() {
+			return nil
+		}
+		select {
+		case <-p.state.done:
+		case <-p.own:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+		return errConnClosed
 	}
 	select {
 	case p.out <- m:

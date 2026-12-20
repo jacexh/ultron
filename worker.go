@@ -160,6 +160,22 @@ func (w *worker) run(ctx context.Context, c workerConn, oneShot bool, welcomed f
 	defer ticker.Stop()
 	loss := time.NewTimer(params.lossTimeout)
 	defer loss.Stop()
+	// Messages leave through their own goroutine: a send blocked by a
+	// stalled network must not keep the loop from noticing the loss.
+	outbox, sendFailed := sendAll(ctx, c)
+	defer close(outbox)
+	send := func(m workerMessage) error {
+		select {
+		case outbox <- m:
+			return nil
+		case err := <-sendFailed:
+			return err
+		case <-loss.C:
+			return errControllerLost
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
 
 	// The Run in progress, if inRun.
 	var (
@@ -225,7 +241,7 @@ func (w *worker) run(ctx context.Context, c workerConn, oneShot bool, welcomed f
 		}
 		lastReport = now
 		w.open = map[segmentKey]*openCounts{}
-		return c.Send(ctx, workerMessage{stats: r})
+		return send(workerMessage{stats: r})
 	}
 
 	for {
@@ -236,12 +252,15 @@ func (w *worker) run(ctx context.Context, c workerConn, oneShot bool, welcomed f
 		case <-loss.C:
 			return false, errControllerLost
 
+		case err := <-sendFailed:
+			return false, err
+
 		case <-ticker.C:
 			var err error
 			if inRun {
 				err = report()
 			} else {
-				err = c.Send(ctx, workerMessage{heartbeat: true})
+				err = send(workerMessage{heartbeat: true})
 			}
 			if err != nil {
 				return false, err
@@ -344,6 +363,23 @@ func (w *worker) run(ctx context.Context, c workerConn, oneShot bool, welcomed f
 			}
 		}
 	}
+}
+
+// sendAll sends the messages queued in outbox over c, in order, until outbox
+// is closed or a send fails; sendFailed then receives the error. Closing c
+// ends a send that blocks.
+func sendAll(ctx context.Context, c workerConn) (outbox chan<- workerMessage, sendFailed <-chan error) {
+	out := make(chan workerMessage, pipeBuffer)
+	failed := make(chan error, 1)
+	go func() {
+		for m := range out {
+			if err := c.Send(ctx, m); err != nil {
+				failed <- err
+				return
+			}
+		}
+	}()
+	return out, failed
 }
 
 // close marks segments as closed: no new Attack starts in them. Once their
