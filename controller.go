@@ -401,6 +401,7 @@ func (r *runState) done() bool {
 func (r *runState) cutTimePoint(now time.Time) {
 	interval := now.Sub(r.lastCut)
 	p := TimePoint{Time: now, Interval: interval}
+	p.Stage, p.Workers = min(max(r.current, 0), len(r.stages)-1), len(r.workers)
 	steps := stepsByAttacker(r.period)
 	for _, name := range r.mix {
 		st := r.period.get(statKey{attacker: name})

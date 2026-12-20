@@ -229,6 +229,11 @@ type TimePoint struct {
 	Time time.Time
 	// Interval is the length of the period.
 	Interval time.Duration
+	// Stage is the index of the Stage that was running when the point was
+	// cut; the last Stage once the Run ended.
+	Stage int
+	// Workers is the number of Workers online when the point was cut.
+	Workers int
 	// Attackers has one row per Attacker of the Mix, in Mix order.
 	Attackers []AttackerPoint
 }
