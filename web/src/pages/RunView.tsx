@@ -4,6 +4,7 @@ import type { Backend } from '../api/backend'
 import type { Model } from '../api/store'
 import { LoadCurve } from '../components/LoadCurve'
 import { Page, PageTitle } from '../components/Page'
+import { Problem } from '../components/Problem'
 import { RunLog } from '../components/RunLog'
 import { StatsTable } from '../components/StatsTable'
 import { Trends } from '../components/Trends'
@@ -36,6 +37,7 @@ export function RunView({ model, backend, goWorkers, onPlan }: Props) {
   const serverNow = useServerNow(model, live)
   const nowMs = live || !isSet(report.EndTime) ? serverNow : Date.parse(report.EndTime)
   const [stopping, setStopping] = useState(false)
+  const [stopError, setStopError] = useState<string | null>(null)
 
   // The Stage shown: the one picked in this Run, else the current one.
   const [picked, setPicked] = useState<{ run: string; stage: number } | null>(null)
@@ -53,8 +55,11 @@ export function RunView({ model, backend, goWorkers, onPlan }: Props) {
 
   const stop = async () => {
     setStopping(true)
+    setStopError(null)
     try {
       await backend.stopRun()
+    } catch (e) {
+      setStopError((e as Error).message)
     } finally {
       setStopping(false)
     }
@@ -83,6 +88,8 @@ export function RunView({ model, backend, goWorkers, onPlan }: Props) {
         title={c.title}
         tone={c.tone}
       />
+
+      {live && stopError && <Problem text={stopError} title="The run did not stop" />}
 
       {warnings.length > 0 && (
         <Alert role="alert" status="warning">

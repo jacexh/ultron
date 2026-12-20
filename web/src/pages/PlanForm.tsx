@@ -1,10 +1,11 @@
-import { Alert, Button, Disclosure, Input, Label, Surface, Switch, TextField, Typography } from '@heroui/react'
+import { Button, Disclosure, Input, Label, Surface, Switch, TextField, Typography } from '@heroui/react'
 import { type ReactNode, useEffect, useState } from 'react'
 import type { Backend } from '../api/backend'
 import type { Defaults, MixEntry, RunState } from '../api/types'
 import { Num, Pick } from '../components/fields'
 import { LoadCurve } from '../components/LoadCurve'
 import { Page, PageTitle } from '../components/Page'
+import { Problem } from '../components/Problem'
 import { type CurveStage, layout, standInLength } from '../lib/curve'
 import { quantileName, span } from '../lib/format'
 import { type Condition, fromPlan, limitUnit, newKey, type PlanForm as Form, quantileConditions, type StageForm, type ThresholdForm, toPlan } from '../lib/planForm'
@@ -108,7 +109,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
   const attackers: [string, string][] = [['', 'All attackers'], ...defaults.mix.map((m): [string, string] => [m.Name, m.Name])]
   const conditions = conditionOptions(form.thresholds.map((t) => t.condition))
   const scopes: ['all' | `${number}`, string][] = [['all', 'Every stage'], ...form.stages.map((s, i): [`${number}`, string] => [`${s.key}`, `Stage ${i + 1}`])]
-  const cols = 'grid items-center gap-3 sm:grid-cols-[64px_1.4fr_1.2fr_1fr_1fr_auto]'
+  const cols = 'grid items-center gap-3 sm:grid-cols-stages'
 
   const start = async () => {
     setPending(true)
@@ -145,7 +146,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
             <span>Target</span>
             <span>Length</span>
             <span>Of which ramp</span>
-            <span className="w-[72px]" />
+            <span className="w-18" />
           </div>
           {form.stages.map((s, i) => (
             <div key={s.key} className={cols}>
@@ -161,7 +162,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
               <Num ariaLabel={`Stage ${i + 1} ramp`} unit="s" value={s.rampSeconds} onChange={(rampSeconds) => editStage(s.key, { rampSeconds })} />
               <Button
                 aria-label={`Remove stage ${i + 1}`}
-                className="w-[72px]"
+                className="w-18"
                 isDisabled={form.stages.length === 1}
                 size="sm"
                 variant="ghost"
@@ -193,7 +194,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
               const n = i + 1
               const anyAttacker = t.condition === 'dropped_ratio' || t.condition === 'no_warnings'
               return (
-                <div key={t.key} className="grid items-center gap-3 lg:grid-cols-[1fr_1.1fr_1.3fr_1fr_auto_auto]">
+                <div key={t.key} className="grid items-center gap-3 lg:grid-cols-thresholds">
                   <Pick ariaLabel={`Threshold ${n} applies to`} options={scopes} value={t.scope === 'all' ? 'all' : `${t.scope}`} onChange={(v) => editThreshold(t.key, { scope: v === 'all' ? 'all' : Number(v) })} />
                   <Pick ariaLabel={`Threshold ${n} attacker`} isDisabled={anyAttacker} options={attackers} value={anyAttacker ? '' : t.attacker} onChange={(attacker) => editThreshold(t.key, { attacker })} />
                   <Pick ariaLabel={`Threshold ${n} condition`} options={conditions} value={t.condition} onChange={(condition) => editThreshold(t.key, { condition })} />
@@ -227,7 +228,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
 
         <Folded title="More settings">
           <Surface className="mt-2 grid gap-4 rounded-3xl p-6 shadow-surface sm:grid-cols-2 lg:grid-cols-4">
-            <Num hint="The run waits for them before it starts; 0 waits for the minimum." integer label="Workers to wait for" value={form.expectedWorkers} onChange={(expectedWorkers) => set({ expectedWorkers })} />
+            <Num hint="The run waits for them before it starts; 0 uses the controller's setting, or starts at once if enough workers are online." integer label="Workers to wait for" value={form.expectedWorkers} onChange={(expectedWorkers) => set({ expectedWorkers })} />
             <Num hint="Bound on every attack; 0 for none." label="Attack timeout" unit="ms" value={form.attackTimeoutMs} onChange={(attackTimeoutMs) => set({ attackTimeoutMs })} />
             {form.stages.map((s, i) =>
               s.model === 'closed' ? (
@@ -253,7 +254,7 @@ export function PlanForm({ backend, online, onStarted }: Props) {
       {error && <Problem text={error} title="The run did not start" />}
 
       <div className="flex flex-wrap items-center justify-between gap-4 border-t border-separator pt-5">
-        <Typography className="max-w-[70ch]" color="muted" type="body-sm">
+        <Typography className="max-w-prose" color="muted" type="body-sm">
           {bounded ? `${span(layout(stages).total)} in total. ` : 'Runs until it is stopped. '}
           {online} {online === 1 ? 'worker' : 'workers'} online{online < wanted ? `; the run waits for ${wanted - online} more` : ''}.
         </Typography>
@@ -262,17 +263,5 @@ export function PlanForm({ backend, online, onStarted }: Props) {
         </Button>
       </div>
     </Page>
-  )
-}
-
-function Problem({ title, text }: { title: string; text: string }) {
-  return (
-    <Alert status="danger">
-      <Alert.Indicator />
-      <Alert.Content>
-        <Alert.Title>{title}</Alert.Title>
-        <Alert.Description>{text}</Alert.Description>
-      </Alert.Content>
-    </Alert>
   )
 }

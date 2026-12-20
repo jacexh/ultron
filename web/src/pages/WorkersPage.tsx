@@ -55,7 +55,7 @@ export function WorkersPage({ model }: { model: Model }) {
       ) : (
         <Table variant="secondary">
           <Table.ScrollContainer>
-            <Table.Content aria-label="Online workers" className="num min-w-[520px]">
+            <Table.Content aria-label="Online workers" className="num min-w-130">
               <Table.Header>
                 <Table.Column isRowHeader>Name</Table.Column>
                 <Table.Column className="text-end">Virtual users</Table.Column>

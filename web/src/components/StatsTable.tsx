@@ -26,7 +26,7 @@ export function StatsTable({ view }: { view: StageView }) {
       </div>
       <Table variant="secondary">
         <Table.ScrollContainer>
-          <Table.Content key={String(all)} aria-label={label} className="num min-w-[560px]">
+          <Table.Content key={String(all)} aria-label={label} className="num min-w-140">
             <Table.Header>
               <Table.Column isRowHeader>Attacker</Table.Column>
               <Table.Column className="text-end">Attacks</Table.Column>

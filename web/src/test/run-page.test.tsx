@@ -46,6 +46,15 @@ describe('Run page, running', () => {
     expect(backend.stops).toBe(1)
   })
 
+  it('shows why the Controller refused to stop the Run', async () => {
+    const backend = new FakeBackend({ run: runningRun })
+    backend.stopError = 'ultron: no Run is in progress'
+    open(backend)
+    await userEvent.click(await screen.findByRole('button', { name: 'Stop run' }))
+    expect(await screen.findByText(backend.stopError)).toBeInTheDocument()
+    expect(screen.getByText('The run did not stop')).toBeInTheDocument()
+  })
+
   it('draws the load curve with every Stage and the current time, and shows the current Stage', async () => {
     open(new FakeBackend({ run: runningRun }))
     const curve = await screen.findByRole('img', { name: /Load curve/ })
@@ -57,15 +66,17 @@ describe('Run page, running', () => {
     open(new FakeBackend({ run: runningRun }))
     await screen.findByRole('button', { name: 'Stop run' })
     expect(columns()).toEqual(['Attacker', 'Attacks', 'Failure ratio', 'p50, ms', 'p99, ms'])
+    // Only the time points wholly in the steady part count: the one cut at
+    // 16:33:27.5685 began 0.8 ms before it, in the Ramp, and is left out.
     expect(figures()).toEqual([
-      ['home', '197', '0.00%', '15', '25'],
-      ['search', '97', '1.03%', '50', '115'],
+      ['home', '133', '0.00%', '15', '25'],
+      ['search', '64', '1.56%', '50', '115'],
     ])
     await userEvent.click(screen.getByRole('switch', { name: 'Show all columns' }))
     expect(columns()).toEqual(['Attacker', 'Attacks', 'Failure ratio', 'Throughput', 'p50, ms', 'p95, ms', 'p99, ms', 'Max, ms'])
     expect(figures().map((r) => [r[0], r[3], r[7]])).toEqual([
       ['home', '67/s', '26'],
-      ['search', '32/s', '153'],
+      ['search', '32/s', '139'],
     ])
   })
 

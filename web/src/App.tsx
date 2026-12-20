@@ -48,13 +48,15 @@ export function App({ backend }: { backend: Backend }) {
   return (
     <div className="min-h-screen">
       <AppBar connected={connected} online={model.workers?.online.length} page={page} running={model.run?.state === 'running'} setPage={setPage} />
-      {page === 'workers' ? (
-        <WorkersPage model={model} />
-      ) : model.run ? (
-        <RunPage backend={backend} dispatch={dispatch} goWorkers={() => setPage('workers')} model={model} />
-      ) : (
-        <Page>{loadError && <PageTitle sub={loadError} title="The controller cannot be reached" tone="danger" />}</Page>
-      )}
+      {/* The Run page stays mounted while hidden, so a Plan being edited survives a visit to the Workers page. */}
+      <div hidden={page !== 'run'}>
+        {model.run ? (
+          <RunPage backend={backend} dispatch={dispatch} goWorkers={() => setPage('workers')} model={model} />
+        ) : (
+          <Page>{loadError && <PageTitle sub={loadError} title="The controller cannot be reached" tone="danger" />}</Page>
+        )}
+      </div>
+      {page === 'workers' && <WorkersPage model={model} />}
     </div>
   )
 }

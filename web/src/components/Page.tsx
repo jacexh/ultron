@@ -2,7 +2,7 @@ import { Typography } from '@heroui/react'
 import type { ReactNode } from 'react'
 
 export const Page = ({ children }: { children: ReactNode }) => (
-  <main className="mx-auto flex max-w-[1180px] flex-col gap-8 px-6 pb-24 pt-8">{children}</main>
+  <main className="mx-auto flex max-w-6xl flex-col gap-8 px-6 pb-24 pt-8">{children}</main>
 )
 
 export type Tone = 'danger' | 'success' | 'accent' | 'warning'
@@ -19,7 +19,7 @@ export function PageTitle({ title, sub, aside, tone }: { title: string; sub?: Re
           {title}
         </Typography>
         {sub && (
-          <Typography className="mt-1 max-w-[72ch]" color="muted" type="body-sm">
+          <Typography className="mt-1 max-w-prose" color="muted" type="body-sm">
             {sub}
           </Typography>
         )}

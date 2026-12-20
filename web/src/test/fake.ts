@@ -13,6 +13,7 @@ export class FakeBackend implements Backend {
   submissions: Submission[] = []
   stops = 0
   startError: string | null = null
+  stopError: string | null = null
   reportURL = '/api/v1/report'
   private listeners: ((p: Push) => void)[] = []
 
@@ -32,6 +33,7 @@ export class FakeBackend implements Backend {
   }
   stopRun = async () => {
     this.stops++
+    if (this.stopError) throw new Error(this.stopError)
   }
   subscribe = (onPush: (p: Push) => void) => {
     this.listeners.push(onPush)

@@ -18,6 +18,12 @@
    word mark is wide and extra bold. */
 @theme {
   --font-sans: "Archivo Variable", "Helvetica Neue", Arial, sans-serif;
+
+  /* The column layouts of the forms and the trends: grid-cols-stages,
+     grid-cols-thresholds, grid-cols-metric. */
+  --grid-template-columns-stages: 4rem 1.4fr 1.2fr 1fr 1fr auto;
+  --grid-template-columns-thresholds: 1fr 1.1fr 1.3fr 1fr auto auto;
+  --grid-template-columns-metric: 15rem 1fr;
 }
 .display { font-stretch: 86%; font-weight: 650; letter-spacing: -0.01em; }
 .num { font-variant-numeric: tabular-nums; font-stretch: 90%; }
